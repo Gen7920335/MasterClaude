@@ -11,7 +11,7 @@ A Claude Code skill and plugin that delegates tasks to other AI coding agents (O
 - **Per-agent model and reasoning effort.** Pick models and effort for each agent per run, or set defaults in one config file.
 - **Role presets.** Reviewer, planner and second-opinion prompts, extendable by adding a Markdown file.
 - **Read-only by default.** Agents cannot edit files unless a single agent is explicitly given write access, optionally followed by a verification command.
-- **Side panel.** `/master-claude` in the desktop app: pick agents, watch progress, and send results to Claude for verification.
+- **Side panel.** `/master-claude` in the desktop app: pick an agent, watch progress, and send results to Claude for verification.
 - **Full run records.** Every prompt, answer and log is saved per run for later review.
 
 ## Contents
@@ -91,7 +91,7 @@ Reasoning effort depends on the model and is read from each CLI (`-Models` lists
 
 ### Panel
 
-Open it with `/master-claude`. Choose targets, models, reasoning effort, role and files, then run. Once a model is chosen, the remaining account limits of that agent (Codex: 5-hour and weekly; agy: per model group) are shown beside it. Runs continue in the background; when they finish, **Ask Claude to verify** places a request to check the results in the prompt box. Desktop app only.
+Open it with `/master-claude`. Choose one agent (pressing another replaces it; several agents at once are for the skill), its model, reasoning effort, role and files, then run. Once a model is chosen, the remaining account limits of that agent (Codex: 5-hour and weekly; agy: per model group) are shown beside it. Runs continue in the background; when they finish, **Ask Claude to verify** places a request to check the results in the prompt box. Desktop app only.
 
 ![MasterClaude panel](docs/pc-panel.png)
 

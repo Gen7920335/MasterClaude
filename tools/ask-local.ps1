@@ -9,8 +9,12 @@ param(
     [string]$Url = "http://127.0.0.1:8080/v1/chat/completions"
 )
 
+$ErrorActionPreference = 'Stop'
 $content = $Prompt
-if ($InputFile) { $content += "`n`n--- INPUT ---`n" + (Get-Content -Raw -Encoding UTF8 $InputFile) }
+if ($InputFile) {
+    if (-not (Test-Path -LiteralPath $InputFile -PathType Leaf)) { throw "-InputFile: '$InputFile' does not exist." }
+    $content += "`n`n--- INPUT ---`n" + (Get-Content -Raw -Encoding UTF8 -LiteralPath $InputFile)
+}
 if (-not $Think) { $content += " /no_think" }
 
 $body = @{
@@ -23,7 +27,7 @@ $body = @{
 $r = Invoke-RestMethod $Url -Method Post -ContentType 'application/json; charset=utf-8' `
     -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 300
 
-# Strip any leftover <think>...</think> block
-$text = $r.choices[0].message.content -replace '(?s)^.*?</think>\s*', ''
+# Strip a leading <think>...</think> block only; a "</think>" inside the answer itself stays.
+$text = ("" + $r.choices[0].message.content) -replace '(?s)^\s*<think>.*?</think>\s*', ''
 $text.Trim()
 if ($r.timings) { Write-Host ("[local] {0} tok, {1:N1} tok/s" -f $r.usage.completion_tokens, $r.timings.predicted_per_second) -ForegroundColor DarkGray }

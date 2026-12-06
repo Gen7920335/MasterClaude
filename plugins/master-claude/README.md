@@ -6,7 +6,7 @@ A side panel for Claude Code that sends one task to other AI coding agents insta
 and puts a "verify these results" request in the prompt box so Claude can check them.
 
 - Open it with `/master-claude`.
-- Pick agents, a model and reasoning effort per agent, a role, optional files, and the task.
+- Pick one agent, its model and reasoning effort, a role, optional files, and the task.
 - Runs start in the background (`ask-ai.ps1 -Background`) and keep going if the panel closes;
   results live in `~/.claude/ask-ai/runs/<runId>/`.
 - Read-only by default; "write" allows edits for a single agent.

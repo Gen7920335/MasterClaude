@@ -39,6 +39,8 @@ export type Card = {
   log: string
   result: string
   error: string
+  /** The agent wrote a stderr.log ("로그 열기" is shown only then). */
+  hasLog: boolean
 }
 
 export type RunView = {

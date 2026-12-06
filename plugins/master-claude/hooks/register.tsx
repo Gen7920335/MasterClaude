@@ -38,6 +38,11 @@ const noteAtom = atom({ plugin: 'master-claude', key: 'note' } as const, '', { s
 let poller: Timer | undefined
 let busy = false
 let lastRunJson = ''
+// Bumped whenever the shown run changes or polling stops: a poll that was already on its way for an
+// older run sees the number moved and drops its result instead of drawing it over the new run.
+let pollGen = 0
+let starting = false // a run is being started: a second press waits for it
+const RUN_ID = /^\d{8}-\d{6}-[0-9a-f]{6}$/
 
 // Text the person is typing lives here, not in $.state: a state write redraws the whole
 // pane, and a redraw sets each field back to its `value`, which drops keys typed while
@@ -94,8 +99,9 @@ async function tailLines($: EngineInterface, path: string, n: number): Promise<s
     if (st.kind !== 'file' || st.size === 0) return []
     const offset = Math.max(0, st.size - 8000)
     const text = await $.fs.read(path, { offset, length: 8000 })
-    let lines = text.replace(ANSI, '').split(/\r?\n/)
-    if (offset > 0) lines = lines.slice(1) // first line may be cut
+    const all = text.replace(ANSI, '').split(/\r?\n/)
+    // The first line may be cut, so drop it, unless it is the only one (one line longer than the tail).
+    const lines = offset > 0 && all.length > 1 ? all.slice(1) : all
     return lines.map(l => l.trimEnd()).filter(l => l.trim() !== '').slice(-n)
   } catch {
     return []
@@ -121,14 +127,18 @@ function reconcileForm(cat: Catalog, f: Form): Form {
   for (const t of Object.keys(models)) {
     const m = models[t]
     const list = cat.models[t] ?? []
-    if (m && m !== UNSET && m !== CLI_DEFAULT && list.length && !list.includes(m)) models[t] = UNSET
+    // A model the list no longer has (or any model at all when the list is empty: then only the CLI default is offered).
+    if (m && m !== UNSET && m !== CLI_DEFAULT && !list.includes(m)) models[t] = UNSET
     if (m === CLI_DEFAULT && list.length) models[t] = UNSET
   }
   for (const t of Object.keys(efforts)) {
     const allowed = effortsFor(cat, t, models[t] && models[t] !== UNSET && models[t] !== CLI_DEFAULT ? models[t] : undefined)
     if (efforts[t] !== UNSET && !allowed.includes(efforts[t])) efforts[t] = UNSET
   }
-  return { ...f, models, efforts }
+  // A role whose file was removed falls back, so the next run does not fail on it.
+  const roles = cat.roles.length ? cat.roles : ['default']
+  const role = roles.includes(f.role) ? f.role : roles.includes('default') ? 'default' : roles[0]
+  return { ...f, models, efforts, role }
 }
 
 async function loadCatalog($: EngineInterface) {
@@ -153,10 +163,10 @@ const usageLoading = new Set<string>()
 // Reads one provider's account limits (codex asks its app-server, agy runs `agy usage`).
 async function loadUsage($: EngineInterface, name: string, force = false) {
   if (!USAGE_PROVIDERS.includes(name) || usageLoading.has(name)) return
-  const old = (await read($, usageAtom))[name]
-  if (!force && old && !old.error && Date.now() - new Date(old.at).getTime() < USAGE_MAX_AGE_MS) return
-  usageLoading.add(name)
+  usageLoading.add(name) // before any await, so two calls at once start one read
   try {
+    const old = (await read($, usageAtom))[name]
+    if (!force && old && !old.error && Date.now() - new Date(old.at).getTime() < USAGE_MAX_AGE_MS) return
     const r = await askAi($, ['-Usage', name], 60_000)
     const u = lastJsonLine(r.stdout) as Usage | undefined
     const value: Usage = u ?? { provider: name, at: new Date().toISOString(), lines: [], info: [], note: '', error: (r.stderr || r.stdout).trim().slice(-200) || `exit ${r.exitCode}` }
@@ -176,7 +186,7 @@ function asList(v: string[] | string | undefined): string[] {
   return Array.isArray(v) ? v : [v]
 }
 
-async function refreshRun($: EngineInterface, runId: string): Promise<RunView | undefined> {
+async function refreshRun($: EngineInterface, runId: string, isCurrent: () => boolean = () => true): Promise<RunView | undefined> {
   const cat = await read($, catalogAtom)
   if (!cat) return undefined
   const dir = `${cat.runsDir}\\${runId}`
@@ -189,13 +199,16 @@ async function refreshRun($: EngineInterface, runId: string): Promise<RunView | 
     const live = status === 'running' || status === 'waiting'
     let log = ''
     if (live) {
-      const err = await tailLines($, `${dir}\\${name}\\stderr.log`, LOG_LINES)
-      log = (err.length ? err : await tailLines($, `${dir}\\${name}\\stdout.log`, LOG_LINES)).join('\n')
+      // The answer's own lines first; progress and warnings (stderr) while it has written none yet.
+      const out = await tailLines($, `${dir}\\${name}\\stdout.log`, LOG_LINES)
+      log = (out.length ? out : await tailLines($, `${dir}\\${name}\\stderr.log`, LOG_LINES)).join('\n')
     }
     const result = live ? '' : (await readText($, `${dir}\\${name}\\result.md`)).trim()
     const error = live || status === 'ok' ? '' : (await tailLines($, `${dir}\\${name}\\stderr.log`, 6)).join('\n')
+    let hasLog = false
+    try { hasLog = (await $.fs.stat(`${dir}\\${name}\\stderr.log`)).kind === 'file' } catch { /* none */ }
     cards.push({
-      name, status, log, result, error,
+      name, status, log, result, error, hasLog,
       seconds: meta?.seconds ?? 0, timeout: meta?.timeout ?? run.timeout ?? 0,
       model: meta?.model ?? '', effort: meta?.effort ?? '', exit: meta?.exit ?? null, warning: meta?.warning ?? '',
     })
@@ -210,6 +223,7 @@ async function refreshRun($: EngineInterface, runId: string): Promise<RunView | 
   }
   // Write only when something changed: every write redraws the pane.
   const json = JSON.stringify(view)
+  if (!isCurrent()) return undefined // another run is shown now
   if (json !== lastRunJson) {
     lastRunJson = json
     await update($, runAtom, () => view)
@@ -222,7 +236,7 @@ async function loadHistory($: EngineInterface) {
   if (!cat) return
   let entries: { name: string; kind: string }[] = []
   try { entries = await $.fs.list(cat.runsDir) } catch { return }
-  const ids = entries.filter(e => e.kind === 'dir' && /^\d{8}-\d{6}-/.test(e.name)).map(e => e.name).sort().reverse().slice(0, HISTORY_SIZE)
+  const ids = entries.filter(e => e.kind === 'dir' && RUN_ID.test(e.name)).map(e => e.name).sort().reverse().slice(0, HISTORY_SIZE)
   const items: HistoryItem[] = []
   for (const runId of ids) {
     const run = await readJson<RunJson>($, `${cat.runsDir}\\${runId}\\run.json`)
@@ -239,6 +253,7 @@ async function loadHistory($: EngineInterface) {
 }
 
 function stopPolling($: EngineInterface) {
+  pollGen++
   poller?.cancel()
   poller = undefined
   $.ui.status(undefined)
@@ -246,13 +261,22 @@ function stopPolling($: EngineInterface) {
 
 function startPolling($: EngineInterface, runId: string) {
   poller?.cancel()
+  const gen = ++pollGen
+  const isCurrent = () => gen === pollGen
+  let misses = 0
   poller = $.clock.every(2000, () => {
     if (busy) return
     busy = true
     void (async () => {
       try {
-        const view = await refreshRun($, runId)
-        if (!view) return
+        const view = await refreshRun($, runId, isCurrent)
+        if (!isCurrent()) return
+        if (!view) {
+          // The run folder is gone or unreadable: stop after a few tries instead of polling forever.
+          if (++misses >= 5) stopPolling($)
+          return
+        }
+        misses = 0
         const finished = view.cards.filter(c => !['running', 'waiting'].includes(c.status)).length
         if (view.done) {
           stopPolling($)
@@ -316,6 +340,14 @@ function fmtReset(iso: string | null): string {
 const roleNames: Record<string, string> = { default: '일반', reviewer: '코드 리뷰어', planner: '설계자', 'second-opinion': '반대 의견' }
 
 async function startRun($: EngineInterface, typedPrompt?: string) {
+  // A second press (or Enter and the button together) while a run is starting would start a second
+  // run: two writers in one folder when writing is allowed.
+  if (starting) return
+  starting = true
+  try { await startRunOnce($, typedPrompt) } finally { starting = false }
+}
+
+async function startRunOnce($: EngineInterface, typedPrompt?: string) {
   const d = await getDraft($)
   if (typedPrompt !== undefined) d.prompt = typedPrompt
   // Save what was typed, once, now that a run starts.
@@ -346,8 +378,7 @@ async function startRun($: EngineInterface, typedPrompt?: string) {
   }
 
   await update($, noteAtom, () => '실행을 시작하는 중…')
-  const inbox = `${cat.runsDir}\\_inbox\\${Date.now()}.md`
-  await $.fs.write(inbox, form.prompt)
+  const inbox = `${cat.runsDir}\\_inbox\\${Date.now()}-${Math.random().toString(36).slice(2, 8)}.md`
 
   const args = ['-Background', '-PromptFile', inbox, '-To', form.targets.join(','), '-Role', form.role, '-Cwd', cwd]
   const models = form.targets.filter(t => t !== 'local' && form.models[t] !== CLI_DEFAULT).map(t => `${t}=${form.models[t]}`)
@@ -358,12 +389,14 @@ async function startRun($: EngineInterface, typedPrompt?: string) {
   if (form.write) args.push('-Write')
 
   try {
+    await $.fs.write(inbox, form.prompt)
     const r = await askAi($, args, 60_000)
     const out = lastJsonLine(r.stdout) as { runId?: string } | undefined
     if (!out?.runId) throw new Error((r.stderr || r.stdout).trim().split(/\r?\n/).slice(-3).join(' ') || `exit ${r.exitCode}`)
     const runId = out.runId
     await update($, expandedAtom, () => '')
     await update($, noteAtom, () => '')
+    stopPolling($) // the run shown before may still be polled
     lastRunJson = ''
     await refreshRun($, runId)
     startPolling($, runId)
@@ -379,8 +412,9 @@ async function showRun($: EngineInterface, runId: string) {
   stopPolling($) // the run shown before may still be polled
   await update($, expandedAtom, () => '')
   lastRunJson = ''
-  const view = await refreshRun($, runId)
-  if (view && !view.done) startPolling($, runId)
+  const gen = pollGen
+  const view = await refreshRun($, runId, () => gen === pollGen)
+  if (view && !view.done && gen === pollGen) startPolling($, runId)
 }
 
 export const register: Register = on => {
@@ -464,7 +498,10 @@ export const register: Register = on => {
       if (name === 'grok') rows = [<Text key="note" dimColor>계정 사용량 정보 없음 (Grok CLI 미제공)</Text>]
       else if (name === 'local') rows = [<Text key="note" dimColor>로컬: 사용량 제한 없음</Text>]
       else if (!u) rows = [<Text key="loading" dimColor>사용량 불러오는 중…</Text>]
-      else if (u.error) rows = [<Text key="err" color="warning" wrap="truncate-end" maxLines={2}>사용량을 못 읽었어요: {u.error}</Text>]
+      else if (u.error) rows = [
+        <Text key="err" color="warning" wrap="truncate-end" maxLines={2}>사용량을 못 읽었어요: {u.error}</Text>,
+        <Button key={`ur-${name}`} plain dimColor onPress={() => void loadUsage($, name, true)}>다시 읽기</Button>,
+      ]
       else rows = [
         // Label flush left, bar and figures flush right, so the bars line up in one column.
         ...u.lines.map(l => (
@@ -529,7 +566,8 @@ export const register: Register = on => {
     const cards = run?.cards.map(c => {
       const open = expanded === c.name
       const live = c.status === 'running' || c.status === 'waiting'
-      const body = c.result || c.error
+      // A failed agent shows why first (stderr), then whatever it printed before it failed.
+      const body = c.status === 'ok' ? c.result : [c.error && `오류:\n${c.error}`, c.result].filter(Boolean).join('\n\n')
       const timing = live
         ? `${fmtTime(c.seconds)}${c.timeout ? ` / 제한 ${fmtTime(c.timeout)}` : ''}`
         : `${fmtTime(c.seconds)}${c.exit !== null ? ` · 종료 코드 ${c.exit}` : ''}`
@@ -545,7 +583,7 @@ export const register: Register = on => {
             : <Text dimColor>출력 기다리는 중…</Text>)}
           {!live && body !== '' && (open
             ? <Long k={`full-${c.name}`} text={body} />
-            : <Text dimColor={!c.result} wrap="truncate-end" maxLines={6}>{body}</Text>)}
+            : <Text dimColor={c.status !== 'ok'} wrap="truncate-end" maxLines={6}>{body}</Text>)}
           {!live && (
             <Box flexDirection="row" gap="sm" flexWrap="wrap">
               {body !== '' && (
@@ -554,7 +592,7 @@ export const register: Register = on => {
                 </Button>
               )}
               {c.result !== '' && <Button key={`res-${c.name}`} dimColor onPress={() => openPath($, `${runDir}\\${c.name}\\result.md`)}>결과 파일 열기</Button>}
-              <Button key={`log-${c.name}`} dimColor onPress={() => openPath($, `${runDir}\\${c.name}\\stderr.log`)}>로그 열기</Button>
+              {c.hasLog && <Button key={`log-${c.name}`} dimColor onPress={() => openPath($, `${runDir}\\${c.name}\\stderr.log`)}>로그 열기</Button>}
             </Box>
           )}
         </Box>
@@ -633,7 +671,7 @@ export const register: Register = on => {
             {cards}
             <Box flexDirection="row" gap="sm" flexWrap="wrap">
               {!run.done && (
-                <Button key="cancel" onPress={() => void askAi($, ['-Cancel', run.runId])}>중지</Button>
+                <Button key="cancel" onPress={() => void askAi($, ['-Cancel', run.runId]).catch(err => update($, noteAtom, () => `중지 요청 실패: ${String(err).slice(0, 200)}`))}>중지</Button>
               )}
               {run.done && (
                 <Button

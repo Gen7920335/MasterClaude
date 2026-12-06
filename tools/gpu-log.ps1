@@ -44,9 +44,12 @@ try {
         $counter++
         if ($Count -gt 0 -and $counter -ge $Count) { break }
 
-        # Sleep until the next fixed tick so the interval does not drift by nvidia-smi's run time.
-        $waitMs = [int]($counter * $IntervalSec * 1000 - $clock.ElapsedMilliseconds)
-        if ($waitMs -gt 0) { Start-Sleep -Milliseconds $waitMs }
+        # Sleep to the next tick of the fixed grid. After falling behind (sleep mode, a stalled
+        # nvidia-smi) this is simply the next tick to come: missed ticks are skipped, not caught up
+        # with samples back to back.
+        $tick = [long]$IntervalSec * 1000
+        $waitMs = $tick - ($clock.ElapsedMilliseconds % $tick)
+        Start-Sleep -Milliseconds $waitMs
     }
 }
 finally {
