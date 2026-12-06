@@ -16,10 +16,11 @@
     "result": "out_file"
   },
   "agy": {
-    "read_note": "Shell commands are blocked in this session and a command attempt ends it without an answer. Explore only with your file tools (list directory, find by name, search, view/read file).",
+    "list_files_chars": 4000,
+    "read_note": "Shell commands are blocked in this session and a command attempt ends it without an answer. You have no directory-listing tool: read files by path (read_file) and search with your file tools, using the file names listed below.",
     "label": "Google Antigravity",
     "exe": ["agy", "%LOCALAPPDATA%\\agy\\bin\\agy.exe"],
-    "read":  ["-p={PROMPT}", "--mode", "plan",         "--print-timeout", "0s", "{DIRS}", "{EXTRA}"],
+    "read":  ["-p={PROMPT}", "--mode", "plan", "--settings", "{\"permissions\":{\"allow\":[\"read_file(*)\"]}}",         "--print-timeout", "0s", "{DIRS}", "{EXTRA}"],
     "write": ["-p={PROMPT}", "--mode", "accept-edits", "--print-timeout", "0s", "{DIRS}", "{EXTRA}"],
     "dir_args": ["--add-dir", "{DIR}"],
     "model_args":  ["--model", "{MODEL}"],

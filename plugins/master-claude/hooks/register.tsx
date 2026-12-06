@@ -133,20 +133,36 @@ function reconcileForm(cat: Catalog, f: Form): Form {
   }
   for (const t of Object.keys(efforts)) {
     const allowed = effortsFor(cat, t, models[t] && models[t] !== UNSET && models[t] !== CLI_DEFAULT ? models[t] : undefined)
-    if (efforts[t] !== UNSET && !allowed.includes(efforts[t])) efforts[t] = UNSET
+    if (efforts[t] !== UNSET && !allowed.includes(efforts[t] ?? '')) efforts[t] = UNSET
   }
   // A role whose file was removed falls back, so the next run does not fail on it.
   const roles = cat.roles.length ? cat.roles : ['default']
-  const role = roles.includes(f.role) ? f.role : roles.includes('default') ? 'default' : roles[0]
+  const role = roles.includes(f.role) ? f.role : roles.includes('default') ? 'default' : roles[0] ?? 'default'
   return { ...f, models, efforts, role }
 }
 
+// What the script printed is checked before it is stored: a stray JSON line from a failed run must
+// not reach the pane, which would then fail to draw.
+function isCatalog(v: unknown): v is Catalog {
+  const c = v as Catalog
+  return !!c && Array.isArray(c.providers) && typeof c.models === 'object' && !!c.models && typeof c.efforts === 'object' && !!c.efforts && Array.isArray(c.roles) && typeof c.runsDir === 'string'
+}
+function isUsage(v: unknown): v is Usage {
+  const u = v as Usage
+  return !!u && Array.isArray(u.lines) && Array.isArray(u.info) && typeof u.at === 'string' && u.lines.every(l => l && typeof l.label === 'string' && typeof l.remaining === 'number')
+}
+
+let catalogLoading = false
+
 async function loadCatalog($: EngineInterface) {
+  if (catalogLoading) return // one refresh at a time
+  catalogLoading = true
   await update($, noteAtom, () => '모델 목록을 불러오는 중…')
   try {
     const r = await askAi($, ['-Catalog'], 90_000)
-    const cat = lastJsonLine(r.stdout) as Catalog | undefined
-    if (!cat) throw new Error((r.stderr || r.stdout).slice(-300) || 'no catalog')
+    const out = lastJsonLine(r.stdout)
+    if (r.exitCode !== 0 || !isCatalog(out)) throw new Error((r.stderr || r.stdout).slice(-300) || `exit ${r.exitCode}`)
+    const cat = out
     await update($, catalogAtom, () => cat)
     await update($, formAtom, f => reconcileForm(cat, f))
     await update($, noteAtom, () => '')
@@ -155,6 +171,8 @@ async function loadCatalog($: EngineInterface) {
     for (const t of form.targets) if (form.models[t] && form.models[t] !== UNSET) void loadUsage($, t, true)
   } catch (err) {
     await update($, noteAtom, () => `목록을 못 불러왔어요: ${String(err).slice(0, 200)}`)
+  } finally {
+    catalogLoading = false
   }
 }
 
@@ -168,7 +186,8 @@ async function loadUsage($: EngineInterface, name: string, force = false) {
     const old = (await read($, usageAtom))[name]
     if (!force && old && !old.error && Date.now() - new Date(old.at).getTime() < USAGE_MAX_AGE_MS) return
     const r = await askAi($, ['-Usage', name], 60_000)
-    const u = lastJsonLine(r.stdout) as Usage | undefined
+    const out = lastJsonLine(r.stdout)
+    const u = isUsage(out) ? out : undefined
     const value: Usage = u ?? { provider: name, at: new Date().toISOString(), lines: [], info: [], note: '', error: (r.stderr || r.stdout).trim().slice(-200) || `exit ${r.exitCode}` }
     await update($, usageAtom, all => ({ ...all, [name]: value }))
   } catch (err) {
@@ -216,10 +235,15 @@ async function refreshRun($: EngineInterface, runId: string, isCurrent: () => bo
   // A worker that died before it could record its error leaves only its own stderr behind.
   let error = run.error ?? ''
   if (!run.done && !error) error = (await tailLines($, `${dir}\\worker-stderr.log`, 4)).join('\n')
+  // Not done long after it must have ended (agents plus -Check each get the time limit): its worker was
+  // killed or the PC restarted. Polling stops; "중지" closes the run (ask-ai -Cancel sees the worker gone).
+  const started = Date.parse(run.started ?? '')
+  const stale = !run.done && !isNaN(started) && Date.now() - started > (2 * (run.timeout ?? 600) + 300) * 1000
+  if (stale && !error) error = '작업 프로세스가 끝난 것 같아요. 중지를 누르면 정리됩니다.'
   const view: RunView = {
     runId, done: !!run.done, cancelled: !!run.cancelled, prompt: run.prompt ?? '',
     role: run.role ?? '', mode: run.mode ?? '', cwd: run.cwd ?? '', files: asList(run.files).join(', '),
-    started: run.started ?? '', timeout: run.timeout ?? 0, error, cards,
+    started: run.started ?? '', timeout: run.timeout ?? 0, error, stale, cards,
   }
   // Write only when something changed: every write redraws the pane.
   const json = JSON.stringify(view)
@@ -278,6 +302,7 @@ function startPolling($: EngineInterface, runId: string) {
         }
         misses = 0
         const finished = view.cards.filter(c => !['running', 'waiting'].includes(c.status)).length
+        if (view.stale) { stopPolling($); return }
         if (view.done) {
           stopPolling($)
           const summary = view.cards.map(c => `${c.name} ${statusWord(c.status)}`).join(', ')
@@ -365,7 +390,7 @@ async function startRunOnce($: EngineInterface, typedPrompt?: string) {
   const hasEfforts = (t: string) => effortsFor(cat, t, realModel(t)).length > 0
   const missing = form.targets.flatMap(t => [
     ...(t !== 'local' && !isSet(form.models[t]) ? [`${t} 모델`] : []),
-    ...(hasEfforts(t) && !effortsFor(cat, t, realModel(t)).includes(form.efforts[t]) ? [`${t} 추론 강도`] : []),
+    ...(hasEfforts(t) && !effortsFor(cat, t, realModel(t)).includes(form.efforts[t] ?? '') ? [`${t} 추론 강도`] : []),
   ])
   if (missing.length) { await update($, noteAtom, () => `선택하세요: ${missing.join(', ')}`); return }
 
@@ -397,9 +422,11 @@ async function startRunOnce($: EngineInterface, typedPrompt?: string) {
     await update($, expandedAtom, () => '')
     await update($, noteAtom, () => '')
     stopPolling($) // the run shown before may still be polled
+    // Taken right after the stop, before any await: a run opened from the history meanwhile wins.
+    const gen = pollGen
     lastRunJson = ''
-    await refreshRun($, runId)
-    startPolling($, runId)
+    await refreshRun($, runId, () => gen === pollGen)
+    if (gen === pollGen) startPolling($, runId)
     void loadHistory($)
   } catch (err) {
     await update($, noteAtom, () => `실행 실패: ${String(err).slice(0, 300)}`)
@@ -408,11 +435,28 @@ async function startRunOnce($: EngineInterface, typedPrompt?: string) {
   }
 }
 
+// "중지": asks the run to stop; a failure is shown, and the run is read again (a run whose worker was
+// gone is closed by the script at once).
+async function cancelRun($: EngineInterface, runId: string) {
+  try {
+    const r = await askAi($, ['-Cancel', runId], 30_000)
+    if (r.exitCode !== 0) throw new Error((r.stderr || r.stdout).trim().split(/\r?\n/).slice(-2).join(' ') || `exit ${r.exitCode}`)
+  } catch (err) {
+    await update($, noteAtom, () => `중지 요청 실패: ${String(err).slice(0, 200)}`)
+    return
+  }
+  const gen = pollGen
+  const view = await refreshRun($, runId, () => gen === pollGen)
+  if (view && !view.done && !poller && gen === pollGen) startPolling($, runId)
+  if (view?.done) { stopPolling($); void loadHistory($) }
+}
+
 async function showRun($: EngineInterface, runId: string) {
   stopPolling($) // the run shown before may still be polled
+  const gen = pollGen // before any await, so a later click wins over this one
   await update($, expandedAtom, () => '')
+  if (gen !== pollGen) return
   lastRunJson = ''
-  const gen = pollGen
   const view = await refreshRun($, runId, () => gen === pollGen)
   if (view && !view.done && gen === pollGen) startPolling($, runId)
 }
@@ -671,7 +715,7 @@ export const register: Register = on => {
             {cards}
             <Box flexDirection="row" gap="sm" flexWrap="wrap">
               {!run.done && (
-                <Button key="cancel" onPress={() => void askAi($, ['-Cancel', run.runId]).catch(err => update($, noteAtom, () => `중지 요청 실패: ${String(err).slice(0, 200)}`))}>중지</Button>
+                <Button key="cancel" onPress={() => void cancelRun($, run.runId)}>중지</Button>
               )}
               {run.done && (
                 <Button

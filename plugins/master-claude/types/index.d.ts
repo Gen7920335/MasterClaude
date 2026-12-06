@@ -56,6 +56,8 @@ export type RunView = {
   timeout: number
   /** Why the run stopped early ('' when it did not). */
   error: string
+  /** Not done long past its time limit: its worker is gone (polling stops). */
+  stale: boolean
   cards: Card[]
 }
 
