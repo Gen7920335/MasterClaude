@@ -84,7 +84,7 @@ function Find-ExeCandidates($c) {
     elseif ($x -match '\.exe$' -and (Test-Path -LiteralPath $x)) { $x }
 }
 function Get-ExeVersion([string]$exe) {
-    try { $r = Invoke-ExeText $exe @('--version') 15; $v = "$($r.out) $($r.err)" } catch { $v = '' }
+    try { $r = Invoke-ExeText $exe @('--version') 10; $v = "$($r.out) $($r.err)" } catch { $v = '' }
     if ($v -match '(\d+)\.(\d+)\.(\d+)') { return [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" }
     return [version]'0.0.0'
 }
@@ -144,20 +144,24 @@ function Read-TextAuto([string]$path) {
 }
 
 # Run a program and return its stdout and stderr as text; stops it after $timeoutSec.
-function Invoke-ExeText([string]$exe, [string[]]$a, [int]$timeoutSec) {
+# Start-ExeText + Complete-ExeText run several at once (the catalog asks agy and grok together).
+function Start-ExeText([string]$exe, [string[]]$a) {
     $psi = New-Object Diagnostics.ProcessStartInfo $exe
     $psi.Arguments = (@($a) | ForEach-Object { ConvertTo-WinArg $_ }) -join ' '
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
     $p = [Diagnostics.Process]::Start($psi)
-    $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
-    if (-not $p.WaitForExit($timeoutSec * 1000)) { Stop-Tree $p.Id; throw "$(Split-Path -Leaf $exe) $($a -join ' ') did not finish in $timeoutSec s" }
-    # A child it left behind may keep the pipes open: take what has arrived, never wait on .Result.
-    $out = if ($o.Wait(5000)) { $o.Result } else { '' }
-    $err = if ($e.Wait(2000)) { $e.Result } else { '' }
-    return @{ out = $out; err = $err; exit = $p.ExitCode }
+    return @{ p = $p; o = $p.StandardOutput.ReadToEndAsync(); e = $p.StandardError.ReadToEndAsync(); what = "$(Split-Path -Leaf $exe) $($a -join ' ')" }
 }
+function Complete-ExeText($h, [int]$timeoutSec) {
+    if (-not $h.p.WaitForExit([Math]::Max(0, $timeoutSec) * 1000)) { Stop-Tree $h.p.Id; throw "$($h.what) did not finish in time" }
+    # A child it left behind may keep the pipes open: take what has arrived, never wait on .Result.
+    $out = if ($h.o.Wait(5000)) { $h.o.Result } else { '' }
+    $err = if ($h.e.Wait(2000)) { $h.e.Result } else { '' }
+    return @{ out = $out; err = $err; exit = $h.p.ExitCode }
+}
+function Invoke-ExeText([string]$exe, [string[]]$a, [int]$timeoutSec) { Complete-ExeText (Start-ExeText $exe $a) $timeoutSec }
 
 function Test-LocalUp {
     try { return ((Invoke-RestMethod $Config.local.health -TimeoutSec 2).status -eq 'ok') } catch { return $false }
@@ -247,7 +251,10 @@ function Exit-LocalServer([string]$id) {
         if ($alive.Count) { return $false }
         $s = Get-OwnedServer -Clean
         if (-not $s) { return $false }
-        Stop-Tree $s.Id; try { [void]$s.WaitForExit(15000) } catch {}
+        Stop-Tree $s.Id
+        $gone = $false; try { $gone = $s.WaitForExit(15000) } catch { $gone = $s.HasExited }
+        # Still running: keep owner.json, so the server stays ours and the next run's end stops it.
+        if (-not $gone) { throw "llama-server (pid $($s.Id)) did not stop within 15 s; it is still running." }
         Remove-Item -LiteralPath (Join-Path $LocalDir 'owner.json') -Force -ErrorAction SilentlyContinue
         return $true
     }
@@ -258,7 +265,7 @@ function Format-Window([int]$mins) {
     if ($mins -eq 10080) { return '주간' }
     if ($mins -gt 0 -and $mins % 1440 -eq 0) { return "$($mins / 1440)일" }
     if ($mins -gt 0 -and $mins % 60 -eq 0) { return "$($mins / 60)시간" }
-    return "$mins분"
+    return "$($mins)분"   # "$mins분" would read as one variable named mins분
 }
 # Codex: ask its app-server (JSON-RPC over stdio) for the live rate limits of the signed-in account.
 function Get-CodexUsage {
@@ -376,12 +383,6 @@ function Show-Run($dir) {
     Write-Output "[run folder] $dir"
 }
 
-# The output lines of a CLI query (`agy models`); none when it fails or hangs past 45 s, so one stuck
-# CLI does not stop the catalog of the others.
-function Invoke-Quiet([string]$exe, [string[]]$a) {
-    try { $r = Invoke-ExeText $exe $a 45 } catch { return }
-    ("" + $r.out + "`n" + $r.err) -split "`r?`n"
-}
 
 function Show-Models {
     $info = Get-ModelInfo
@@ -443,10 +444,18 @@ function Get-ModelInfo {
         } catch {}
     }
 
-    $exe = Resolve-ProviderExe agy
-    if ($exe) {
+    # agy and grok are asked at the same time, 40 s in all: one stuck CLI costs that, not twice.
+    $started = @{}
+    foreach ($n in 'agy', 'grok') { $x = Resolve-ProviderExe $n; if ($x) { try { $started[$n] = Start-ExeText $x @('models') } catch {} } }
+    $deadline = (Get-Date).AddSeconds(40)
+    $linesOf = @{}
+    foreach ($n in $started.Keys) {
+        try { $r = Complete-ExeText $started[$n] ([int]($deadline - (Get-Date)).TotalSeconds); $linesOf[$n] = ("" + $r.out + "`n" + $r.err) -split "`r?`n" } catch { $linesOf[$n] = @() }
+    }
+
+    if ($started.agy) {
         $order = @('low', 'medium', 'high', 'xhigh', 'max', 'ultra')
-        foreach ($line in Invoke-Quiet $exe @('models')) {
+        foreach ($line in $linesOf.agy) {
             if ($line -notmatch '^([a-z0-9][\w.-]+)\t') { continue }
             $id = $Matches[1]
             if ($id -match '^(.+)-(low|medium|high|xhigh|max|ultra)$') { $base = $Matches[1]; $e = $Matches[2] } else { $base = $id; $e = $null }
@@ -455,8 +464,7 @@ function Get-ModelInfo {
         }
     }
 
-    $exe = Resolve-ProviderExe grok
-    if ($exe) { $models.grok = @(Invoke-Quiet $exe @('models') | ForEach-Object { if ($_ -match '^\s+[*-]\s+([\w.-]+)') { $Matches[1] } }) }
+    if ($started.grok) { $models.grok = @($linesOf.grok | ForEach-Object { if ($_ -match '^\s+[*-]\s+([\w.-]+)') { $Matches[1] } }) }
     foreach ($id in $models.grok) { $me.grok[$id] = @($Config.grok.efforts) }
 
     try { $models.local = @((Invoke-RestMethod $Config.local.models_url -TimeoutSec 3).data | ForEach-Object { Split-Path -Leaf $_.id }) }
@@ -518,6 +526,15 @@ if ($Cancel) {
     if (-not $r.done -and (Test-Path -LiteralPath $wj)) {
         $w = Get-Content -Raw -Encoding UTF8 -LiteralPath $wj | ConvertFrom-Json
         if (-not (Test-SameProcess $w.pid $w.ticks)) {
+            # Its agents may still be running (a write agent still editing): stop them first.
+            foreach ($mf in Get-ChildItem -LiteralPath $d -Directory | ForEach-Object { Join-Path $_.FullName 'meta.json' } | Where-Object { Test-Path -LiteralPath $_ }) {
+                try {
+                    $m = Get-Content -Raw -Encoding UTF8 -LiteralPath $mf | ConvertFrom-Json
+                    if ($m.status -notin 'running', 'waiting') { continue }
+                    if ($m.pid -and (Test-SameProcess $m.pid $m.ticks)) { Stop-Tree $m.pid }
+                    $m.status = 'cancelled'; Write-FileAtomic $mf ($m | ConvertTo-Json)
+                } catch {}
+            }
             $r.done = $true; $r.cancelled = $true
             $r | Add-Member -Force -NotePropertyName error -NotePropertyValue 'The run''s worker process had stopped; closed on cancel.'
             Write-FileAtomic $rj ($r | ConvertTo-Json -Depth 4)
@@ -591,9 +608,14 @@ function Split-PathList([string]$s) {
         $tok = [regex]::Split($part, '([,;])')   # pieces at even indexes, separators at odd ones
         $i = 0
         while ($i -lt $tok.Count) {
-            $cur = $tok[$i]; $j = $i
-            while (-not (& $exists $cur) -and $j + 2 -lt $tok.Count) { $cur += $tok[$j + 1] + $tok[$j + 2]; $j += 2 }
-            if (& $exists $cur) { $i = $j + 2 } else { $cur = $tok[$i]; $i += 2 }   # not found: report the piece itself
+            # The longest run of pieces that names an existing path wins ("report,final.txt" over
+            # "report" when both exist); none: the piece itself is reported (and fails as missing).
+            $cur = $tok[$i]; $next = $i + 2
+            for ($j = $tok.Count - 1; $j -gt $i; $j -= 2) {
+                $try = -join $tok[$i..$j]
+                if (& $exists $try) { $cur = $try; $next = $j + 2; break }
+            }
+            $i = $next
             $x = $cur.Trim().Trim('"'); if ($x) { $x }
         }
     }
@@ -614,38 +636,60 @@ function Test-TextFile([string]$path) {
         return -not ([Array]::IndexOf($buf, [byte]0, 0, $n) -ge 0)
     } catch { return $false }
 }
-# Up to $max files (a working folder may be a whole drive).
-function Get-FolderFiles([string]$root, [int]$max = [int]::MaxValue) {
-    $stack = New-Object Collections.Stack; $stack.Push($root); $n = 0
+# Files that usually hold keys or passwords are never taken from a folder (a file named on its own is
+# still sent); the prompt names them so the agent knows they were left out.
+$SecretNames = '^(\.env(\..*)?|\.npmrc|\.pypirc|\.netrc|\.git-credentials|credentials(\..*)?|secrets?(\..*)?|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|.*\.(pem|key|pfx|p12|jks|keystore|kdbx|ppk))$'
+$SkippedSecrets = New-Object Collections.Generic.List[string]
+# Up to $max files, in path order within each folder (for content: text files, secrets left out); the walk stops there, so a folder with
+# hundreds of thousands of files costs no more than the limit. A cancel ends it early.
+function Get-FolderFiles([string]$root, [int]$max, [string]$cancelPath, [bool]$forContent = $true) {
+    $stack = New-Object Collections.Stack; $stack.Push($root); $n = 0; $seen = 0
     while ($stack.Count -and $n -lt $max) {
         $d = $stack.Pop()
         try { $subs = [IO.Directory]::GetDirectories($d); $files = [IO.Directory]::GetFiles($d) } catch { continue }
-        foreach ($s in $subs) {
+        [Array]::Sort($subs, [StringComparer]::OrdinalIgnoreCase); [Array]::Sort($files, [StringComparer]::OrdinalIgnoreCase)
+        for ($k = $subs.Count - 1; $k -ge 0; $k--) {   # pushed in reverse so they are popped in order
+            $s = $subs[$k]
             if ((Split-Path -Leaf $s) -match $SkipDirNames) { continue }
-            if (([IO.File]::GetAttributes($s) -band [IO.FileAttributes]::ReparsePoint)) { continue }   # no junction loops
+            try { if ([IO.File]::GetAttributes($s) -band [IO.FileAttributes]::ReparsePoint) { continue } } catch { continue }   # no junction loops
             $stack.Push($s)
         }
         foreach ($f in $files) {
+            if ($cancelPath -and (++$seen % 200 -eq 0) -and (Test-Path -LiteralPath $cancelPath)) { return }
             # A broken link or a file deleted meanwhile is skipped, not fatal.
             try {
                 $i = New-Object IO.FileInfo $f
                 if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
-                if ($i.Length -gt 0 -and $i.Length -le 1MB) { $f; if (++$n -ge $max) { break } }
+                if ($i.Length -le 0 -or $i.Length -gt 1MB) { continue }
+                if ($forContent) {
+                    if ($i.Name -match $SecretNames) { $SkippedSecrets.Add($f); continue }
+                    if (-not (Test-TextFile $f)) { continue }
+                }
+                $f; if (++$n -ge $max) { break }
             } catch {}
         }
     }
 }
-$InlineFiles = @(); $SkippedFromDirs = 0
+# Up to 300 files in all. Past that, files named one by one are listed in $OverLimit, and $DirsCut says
+# a folder had more text files than were taken.
+$InlineFiles = @(); $OverLimit = @(); $DirsCut = $false
 # A -Background parent only checks the arguments and hands them on; its worker reads the folders.
 # With -NoInline only the local model gets file text, so the folders are read only for it.
 if (-not $Background -and (-not $NoInline -or 'local' -in $targets)) {
+    $scanCancel = if ($RunId) { Join-Path $RunsDir "$RunId\cancel" } else { '' }
+    # Not $list: PowerShell names are case-blind, and that is the -List switch.
+    $picked = New-Object Collections.Generic.List[string]
     foreach ($p in $Files) {
         if (Test-Path -LiteralPath $p -PathType Container) {
-            $InlineFiles += @(Get-FolderFiles $p | Sort-Object | Where-Object { Test-TextFile $_ })
-        } else { $InlineFiles += $p }
+            if ($picked.Count -ge 300) { $DirsCut = $true; continue }
+            # One more than fits, to tell "all of it fit" from "some was left".
+            foreach ($f in @(Get-FolderFiles $p (301 - $picked.Count) $scanCancel)) { if (-not $picked.Contains($f)) { $picked.Add($f) } }
+            if ($picked.Count -gt 300) { $DirsCut = $true; $picked.RemoveAt(300) }
+        } elseif ($picked.Contains($p)) { continue }
+        elseif ($picked.Count -ge 300) { $OverLimit += $p }
+        else { $picked.Add($p) }
     }
-    $InlineFiles = @($InlineFiles | Select-Object -Unique)
-    if ($InlineFiles.Count -gt 300) { $SkippedFromDirs = $InlineFiles.Count - 300; $InlineFiles = @($InlineFiles | Select-Object -First 300) }
+    $InlineFiles = @($picked)
 }
 # Folders of -Files that lie outside -Cwd: agy run headless may read only inside its workspace, so they
 # are added to it (providers.json dir_args); a CLI reading the rest of a cut-off file needs them too.
@@ -685,24 +729,33 @@ function Get-InlineBudget([string]$t) {
     if ($v) { [int]$v } else { 24000 }
 }
 function Add-FileContents([string]$text, [int]$budget, [bool]$canRead) {
-    if (-not $InlineFiles.Count) { return @{ text = $text; warning = '' } }
+    if (-not $InlineFiles.Count -and -not $OverLimit.Count -and -not $SkippedSecrets.Count) { return @{ text = $text; warning = '' } }
     $cut = @(); $left = @()
     $body = New-Object System.Text.StringBuilder
     foreach ($f in $InlineFiles) {
         # Files past the limit are only listed (in the header below), not read or repeated in the body.
         if ($budget -le 0) { $left += $f; continue }
-        $c = "" + (Get-Content -Raw -Encoding UTF8 -LiteralPath $f)
-        if ($c.Length -gt $budget) { $cut += "$f (first $budget of $($c.Length) chars)"; $c = $c.Substring(0, $budget) + "`n...[truncated here]"; $budget = 0 }
-        else { $budget -= $c.Length }
+        # Only budget+1 chars are read, so a huge file named on its own is not loaded whole.
+        $r = New-Object IO.StreamReader($f, [Text.Encoding]::UTF8, $true)
+        try {
+            $buf = New-Object char[] ($budget + 1); $n = 0
+            while ($n -lt $buf.Length) { $k = $r.Read($buf, $n, $buf.Length - $n); if ($k -le 0) { break }; $n += $k }
+        } finally { $r.Dispose() }
+        if ($n -gt $budget) {
+            $size = (New-Object IO.FileInfo $f).Length
+            $cut += "$f (first $budget chars of a $size-byte file)"; $c = (New-Object string($buf, 0, $budget)) + "`n...[truncated here]"; $budget = 0
+        } else { $c = New-Object string($buf, 0, $n); $budget -= $n }
         [void]$body.AppendLine("### $f").AppendLine('```').AppendLine($c).AppendLine('```')
     }
     $folders = @($Files | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
-    # A whole folder can leave many files out: name the first ten and count the rest (with those past the
-    # 300-file limit). Files given one by one are all named.
-    if ($folders.Count -and ($left.Count -gt 10 -or $SkippedFromDirs)) {
-        $more = $left.Count - [Math]::Min(10, $left.Count) + $SkippedFromDirs
-        $left = @($left | Select-Object -First 10)
-        if ($more) { $left += "...and $more more text files under: $($folders -join ', ')" }
+    # A whole folder can leave many files out: name the first ten and count the rest. Files given one by
+    # one are all named, including those past the 300-file limit.
+    $more = 0
+    if ($folders.Count -and $left.Count -gt 10) { $more = $left.Count - 10; $left = @($left | Select-Object -First 10) }
+    $left += $OverLimit
+    if ($more -or $DirsCut) {
+        $count = if ($DirsCut) { 'more' } else { "$more more" }
+        $left += "...and $count text files under: $($folders -join ', ')$(if ($DirsCut) { ' (only the first 300 files in all are taken)' })"
     }
     $b = New-Object System.Text.StringBuilder
     [void]$b.Append($text).AppendLine().AppendLine("## File contents")
@@ -714,8 +767,12 @@ function Add-FileContents([string]$text, [int]$budget, [bool]$canRead) {
     } else {
         [void]$b.AppendLine("The full contents of every relevant file are below; you do not need tools to read them.")
     }
+    if ($SkippedSecrets.Count) {
+        [void]$b.AppendLine("Left out because they may hold keys or passwords (do not read them): " + ($SkippedSecrets -join ', '))
+    }
     [void]$b.Append($body.ToString())
     $w = @(); if ($cut.Count) { $w += "truncated: " + ($cut -join '; ') }; if ($left.Count) { $w += "omitted: " + ($left -join '; ') }
+    if ($SkippedSecrets.Count) { $w += "not sent (may hold secrets): " + ($SkippedSecrets -join '; ') }
     return @{ text = $b.ToString(); warning = ($w -join ' | ') }
 }
 $inlineFor = @{}; $headFor = @{}
@@ -730,7 +787,7 @@ if (-not $Background) {
         if ($Config.$t.list_files_chars) {
             if ($null -eq $script:cwdList) {
                 $limit = [int]$Config.$t.list_files_chars
-                $names = @(Get-FolderFiles $Cwd 2000 | Sort-Object | ForEach-Object { $_.Substring($Cwd.TrimEnd('\').Length).TrimStart('\') })
+                $names = @(Get-FolderFiles $Cwd 2000 '' $false | Sort-Object | ForEach-Object { $_.Substring($Cwd.TrimEnd('\').Length).TrimStart('\') })
                 $lb = New-Object Text.StringBuilder; $shown = 0
                 foreach ($nm in $names) { if ($lb.Length + $nm.Length + 3 -gt $limit) { break }; [void]$lb.AppendLine("- $nm"); $shown++ }
                 if ($shown -lt $names.Count) { [void]$lb.AppendLine("- ...and $($names.Count - $shown)$(if ($names.Count -ge 2000) { '+' }) more") }
@@ -756,7 +813,7 @@ New-Item -ItemType Directory -Force -Path $runDir | Out-Null
 
 function New-LiveLog($reader, $path) {
     $fs = New-Object IO.FileStream($path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
-    [pscustomobject]@{ reader = $reader; task = $reader.ReadLineAsync(); fs = $fs; text = New-Object Text.StringBuilder; eof = $false }
+    [pscustomobject]@{ reader = $reader; task = $reader.ReadLineAsync(); fs = $fs; path = $path; eof = $false }
 }
 # Append every line that has arrived; returns without blocking. Lines are flushed as they come.
 # At most 500 lines per call: an agent that prints without pause must not keep the loop from checking
@@ -766,7 +823,6 @@ function Update-LiveLog($log) {
     while (-not $log.eof -and $log.task.IsCompleted -and $n++ -lt 500) {
         $line = $log.task.Result
         if ($null -eq $line) { $log.eof = $true; $log.fs.Dispose(); break }
-        [void]$log.text.AppendLine($line)
         $b = $Utf8.GetBytes($line + "`n"); $log.fs.Write($b, 0, $b.Length); $log.fs.Flush()
         $log.task = $log.reader.ReadLineAsync()
     }
@@ -775,7 +831,6 @@ function Close-LiveLog($log, [int]$waitMs) {
     $deadline = (Get-Date).AddMilliseconds($waitMs)
     while (-not $log.eof -and (Get-Date) -lt $deadline) { Update-LiveLog $log; if (-not $log.eof) { Start-Sleep -Milliseconds 50 } }
     if (-not $log.eof) { $log.eof = $true; $log.fs.Dispose() }
-    $log.text.ToString()
 }
 function Save-Meta($dir, $h) { Write-FileAtomic (Join-Path $dir 'meta.json') ($h | ConvertTo-Json) }
 # Elapsed-time updates while an agent runs: a failed one only waits for the next, it never stops the run.
@@ -870,7 +925,7 @@ foreach ($t in $targets | Where-Object { $_ -ne 'local' }) {
     $psi.EnvironmentVariables['ASK_AI_DEPTH'] = '1'
     $psi.EnvironmentVariables['NO_COLOR'] = '1'
 
-    $p = $null
+    $p = $null; $so = $null; $se = $null; $wr = $null   # never the previous agent's
     try {
         $p = [System.Diagnostics.Process]::Start($psi)
         # Read both streams line by line and append each line to its log at once, so the pane can show live progress.
@@ -888,6 +943,8 @@ foreach ($t in $targets | Where-Object { $_ -ne 'local' }) {
         [IO.File]::WriteAllText((Join-Path $pdir 'stderr.log'), "Failed to start ${t}: $($_.Exception.Message)", $Utf8)
         continue
     }
+    # Who the agent is, so -Cancel can stop it when this worker has died.
+    try { $meta.pid = $p.Id; $meta.ticks = $p.StartTime.Ticks } catch {}
     $jobs += [pscustomobject]@{ name = $t; cfg = $cfg; proc = $p; so = $so; se = $se; wr = $wr; dir = $pdir; out = $outFile; meta = $meta; sw = [Diagnostics.Stopwatch]::StartNew(); saved = 0.0; done = $false }
     Save-Meta $pdir $meta
 }
@@ -915,6 +972,8 @@ function Send-Local($l) {
     $l.cts = New-Object Threading.CancellationTokenSource
     $content = New-Object Net.Http.StringContent($body, $Utf8, 'application/json')
     $l.task = $l.client.PostAsync($Config.local.http, $content, $l.cts.Token)
+    # The model the server actually serves (a server started by hand may not be the configured one).
+    try { $m = @((Invoke-RestMethod $Config.local.models_url -TimeoutSec 3).data)[0].id; if ($m) { $l.meta.model = Split-Path -Leaf $m } } catch {}
     $l.state = 'asking'; Save-Meta $l.dir $l.meta
 }
 function Step-Local($l, [bool]$cancelled) {
@@ -985,10 +1044,11 @@ while (($jobs | Where-Object { -not $_.done }) -or ($local -and $local.state -ne
         if ($j.proc.HasExited -or $timedOut -or $cancelled) {
             if (-not $j.proc.HasExited) { Stop-Tree $j.proc.Id; $j.meta.status = $(if ($cancelled) { 'cancelled' } else { 'timeout' }) }
             [void]$j.proc.WaitForExit(5000)
-            $stdout = Close-LiveLog $j.so 5000
-            $stderr = Close-LiveLog $j.se 5000
+            # The output is kept only in its log file (not in memory as well), and read back once here.
+            Close-LiveLog $j.so 5000; Close-LiveLog $j.se 5000
             $ansi = "\x1B\[[0-9;?]*[ -/]*[@-~]"
             if ($j.cfg.result -ne 'out_file' -or -not (Test-Path -LiteralPath $j.out) -or -not (Get-Content -Raw -LiteralPath $j.out)) {
+                $stdout = [IO.File]::ReadAllText($j.so.path, $Utf8)
                 [IO.File]::WriteAllText($j.out, ([regex]::Replace($stdout, $ansi, '')).Trim(), $Utf8)
             }
             if ($j.meta.status -notin 'timeout', 'cancelled') {

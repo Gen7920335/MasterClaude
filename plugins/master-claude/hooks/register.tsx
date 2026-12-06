@@ -159,7 +159,7 @@ async function loadCatalog($: EngineInterface) {
   catalogLoading = true
   await update($, noteAtom, () => '모델 목록을 불러오는 중…')
   try {
-    const r = await askAi($, ['-Catalog'], 90_000)
+    const r = await askAi($, ['-Catalog'], 120_000)
     const out = lastJsonLine(r.stdout)
     if (r.exitCode !== 0 || !isCatalog(out)) throw new Error((r.stderr || r.stdout).slice(-300) || `exit ${r.exitCode}`)
     const cat = out
@@ -200,6 +200,14 @@ async function loadUsage($: EngineInterface, name: string, force = false) {
 type RunJson = { targets: string[] | string; done: boolean; cancelled: boolean; prompt: string; role?: string; mode?: string; cwd?: string; files?: string[] | string; started?: string; timeout?: number; error?: string }
 type MetaJson = { status: string; seconds: number; timeout?: number; model: string; effort: string; exit?: number | null; warning?: string }
 
+// A finished run never shows an agent as still waiting or running (its worker ended before the agent
+// did, or before it started it).
+function cardStatus(meta: MetaJson | undefined, run: RunJson): string {
+  const s = meta?.status ?? 'waiting'
+  if (run.done && (s === 'waiting' || s === 'running')) return run.cancelled ? 'cancelled' : 'error'
+  return s
+}
+
 function asList(v: string[] | string | undefined): string[] {
   if (!v) return []
   return Array.isArray(v) ? v : [v]
@@ -214,7 +222,7 @@ async function refreshRun($: EngineInterface, runId: string, isCurrent: () => bo
   const cards: Card[] = []
   for (const name of asList(run.targets)) {
     const meta = await readJson<MetaJson>($, `${dir}\\${name}\\meta.json`)
-    const status = meta?.status ?? 'waiting'
+    const status = cardStatus(meta, run)
     const live = status === 'running' || status === 'waiting'
     let log = ''
     if (live) {
@@ -268,7 +276,7 @@ async function loadHistory($: EngineInterface) {
     const cards = []
     for (const name of asList(run.targets)) {
       const meta = await readJson<MetaJson>($, `${cat.runsDir}\\${runId}\\${name}\\meta.json`)
-      cards.push({ name, status: meta?.status ?? 'waiting', seconds: meta?.seconds ?? 0 })
+      cards.push({ name, status: cardStatus(meta, run), seconds: meta?.seconds ?? 0 })
     }
     items.push({ runId, started: run.started ?? '', prompt: run.prompt ?? '', cards })
   }
@@ -438,6 +446,8 @@ async function startRunOnce($: EngineInterface, typedPrompt?: string) {
 // "중지": asks the run to stop; a failure is shown, and the run is read again (a run whose worker was
 // gone is closed by the script at once).
 async function cancelRun($: EngineInterface, runId: string) {
+  // Taken before the wait: another run opened meanwhile bumps it, and this reply then changes nothing.
+  const gen = pollGen
   try {
     const r = await askAi($, ['-Cancel', runId], 30_000)
     if (r.exitCode !== 0) throw new Error((r.stderr || r.stdout).trim().split(/\r?\n/).slice(-2).join(' ') || `exit ${r.exitCode}`)
@@ -445,9 +455,10 @@ async function cancelRun($: EngineInterface, runId: string) {
     await update($, noteAtom, () => `중지 요청 실패: ${String(err).slice(0, 200)}`)
     return
   }
-  const gen = pollGen
+  if (gen !== pollGen) return
   const view = await refreshRun($, runId, () => gen === pollGen)
-  if (view && !view.done && !poller && gen === pollGen) startPolling($, runId)
+  if (gen !== pollGen) return
+  if (view && !view.done && !poller) startPolling($, runId)
   if (view?.done) { stopPolling($); void loadHistory($) }
 }
 
