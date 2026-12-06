@@ -100,6 +100,9 @@ async function tailLines($: EngineInterface, path: string, n: number): Promise<s
     const offset = Math.max(0, st.size - 8000)
     const text = await $.fs.read(path, { offset, length: 8000 })
     const all = text.replace(ANSI, '').split(/\r?\n/)
+    // A log ends with a newline: drop the empty piece after it, or one over-long last line would be taken
+    // for the cut first line below and dropped.
+    while (all.length > 1 && all[all.length - 1] === '') all.pop()
     // The first line may be cut, so drop it, unless it is the only one (one line longer than the tail).
     const lines = offset > 0 && all.length > 1 ? all.slice(1) : all
     return lines.map(l => l.trimEnd()).filter(l => l.trim() !== '').slice(-n)
@@ -233,7 +236,7 @@ async function refreshRun($: EngineInterface, runId: string, isCurrent: () => bo
     const result = live ? '' : (await readText($, `${dir}\\${name}\\result.md`)).trim()
     const error = live || status === 'ok' ? '' : (await tailLines($, `${dir}\\${name}\\stderr.log`, 6)).join('\n')
     let hasLog = false
-    try { hasLog = (await $.fs.stat(`${dir}\\${name}\\stderr.log`)).kind === 'file' } catch { /* none */ }
+    try { const st = await $.fs.stat(`${dir}\\${name}\\stderr.log`); hasLog = st.kind === 'file' && st.size > 0 } catch { /* none */ }
     cards.push({
       name, status, log, result, error, hasLog,
       seconds: meta?.seconds ?? 0, timeout: meta?.timeout ?? run.timeout ?? 0,
@@ -388,6 +391,9 @@ async function startRunOnce($: EngineInterface, typedPrompt?: string) {
   const form = await read($, formAtom)
   const cat = await read($, catalogAtom)
   if (!cat) { await update($, noteAtom, () => '먼저 모델 목록을 불러와야 해요.'); return }
+  // One run at a time: a second one started while the first still works could edit the same folder.
+  const shown = await read($, runAtom)
+  if (shown && !shown.done && !shown.stale) { await update($, noteAtom, () => '진행 중인 실행이 있어요. 끝나거나 중지한 뒤 시작하세요.'); return }
   if (!form.prompt.trim()) { await update($, noteAtom, () => '맡길 작업을 입력하세요.'); return }
   if (form.targets.length === 0) { await update($, noteAtom, () => 'AI를 하나 이상 고르세요.'); return }
   if (form.write && (form.targets.length !== 1 || form.targets[0] === 'local')) {

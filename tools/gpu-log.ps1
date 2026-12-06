@@ -18,8 +18,10 @@ $header = "index,timestamp,power_w,temp_c,util_pct,mem_mib,clock_mhz"
 $query  = "index,timestamp,power.draw,temperature.gpu,utilization.gpu,memory.used,clocks.gr"
 
 # WriteThrough + Flush($true): bypass the OS write cache so lines are on disk before the next sample.
+# -ErrorAction Stop: a log that cannot be opened (locked by Excel, say) ends the script here instead of
+# looping on a null stream. Not script-wide: nvidia-smi's stderr (2>&1) would then stop it too.
 $fs = New-Object System.IO.FileStream($Out, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write,
-    [System.IO.FileShare]::ReadWrite, 4096, [System.IO.FileOptions]::WriteThrough)
+    [System.IO.FileShare]::ReadWrite, 4096, [System.IO.FileOptions]::WriteThrough) -ErrorAction Stop
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 
 function Write-Line([string]$text) {
@@ -53,5 +55,5 @@ try {
     }
 }
 finally {
-    $fs.Dispose()
+    if ($fs) { $fs.Dispose() }
 }

@@ -532,6 +532,10 @@ if ($Cancel) {
                     $m = Get-Content -Raw -Encoding UTF8 -LiteralPath $mf | ConvertFrom-Json
                     if ($m.status -notin 'running', 'waiting') { continue }
                     if ($m.pid -and (Test-SameProcess $m.pid $m.ticks)) { Stop-Tree $m.pid }
+                    # The local model: its run was a user of llama-server; let the server go when no one else uses it.
+                    if ($m.provider -eq 'local') {
+                        try { if (Exit-LocalServer $Cancel) { $m.server = "$($m.server), stopped after use" } } catch { $m.server = "$($m.server), not released: $($_.Exception.Message)" }
+                    }
                     $m.status = 'cancelled'; Write-FileAtomic $mf ($m | ConvertTo-Json)
                 } catch {}
             }
@@ -580,7 +584,14 @@ $effortFor = ConvertTo-PerProvider $Effort $targets 'Effort'
 if ($modelFor.ContainsKey('local')) { throw "The local model is whatever llama-server was started with; restart the server with another .gguf to change it." }
 foreach ($t in $targets) {
     if (-not $modelFor.ContainsKey($t)  -and $Config.$t.defaults.model)  { $modelFor[$t]  = $Config.$t.defaults.model }
-    if (-not $effortFor.ContainsKey($t) -and $Config.$t.defaults.effort) { $effortFor[$t] = $Config.$t.defaults.effort }
+    # A default effort the chosen model does not take is left out (an explicit -Effort is still checked below).
+    if (-not $effortFor.ContainsKey($t) -and $Config.$t.defaults.effort) {
+        $d = $Config.$t.defaults.effort
+        $m = if ($Config.$t.model_effort_suffix -and $modelFor[$t]) { $modelFor[$t] -replace '-(low|medium|high|xhigh|max|ultra)$', '' } else { $modelFor[$t] }
+        $known = Get-KnownEfforts $t $m
+        $ok = if ($null -ne $known) { $d -in @($known) } else { $d -in @($Config.$t.efforts) }
+        if ($ok) { $effortFor[$t] = $d }
+    }
     # agy ids carry the effort ("gemini-4-neon-high"); with an explicit -Effort, drop the suffix so the two don't conflict.
     if ($Config.$t.model_effort_suffix -and $modelFor[$t] -and $effortFor[$t]) {
         $modelFor[$t] = $modelFor[$t] -replace '-(low|medium|high|xhigh|max|ultra)$', ''
@@ -603,7 +614,8 @@ $Cwd   = (Resolve-Path -LiteralPath $Cwd).Path
 # A path that itself holds , or ; is kept whole: pieces are joined back while they do not name an
 # existing path on their own ("D:\a,b\c.txt" stays one path, "x.ps1,y.ps1" becomes two).
 function Split-PathList([string]$s) {
-    $exists = { param($p) $p = $p.Trim().Trim('"'); $p -and (Test-Path -LiteralPath $(if ([IO.Path]::IsPathRooted($p)) { $p } else { Join-Path $Cwd $p })) }
+    # A joined candidate may hold quotes ("a.ps1", "b.ps1"), which .NET refuses as a path: not a path.
+    $exists = { param($p) $p = $p.Trim().Trim('"').Trim(); try { $p -and (Test-Path -LiteralPath $(if ([IO.Path]::IsPathRooted($p)) { $p } else { Join-Path $Cwd $p })) } catch { $false } }
     foreach ($part in ($s -split '\|')) {
         $tok = [regex]::Split($part, '([,;])')   # pieces at even indexes, separators at odd ones
         $i = 0
@@ -616,7 +628,7 @@ function Split-PathList([string]$s) {
                 if (& $exists $try) { $cur = $try; $next = $j + 2; break }
             }
             $i = $next
-            $x = $cur.Trim().Trim('"'); if ($x) { $x }
+            $x = $cur.Trim().Trim('"').Trim(); if ($x) { $x }
         }
     }
 }
@@ -633,6 +645,8 @@ function Test-TextFile([string]$path) {
     try {
         $fs = [IO.File]::OpenRead($path)
         try { $buf = New-Object byte[] 4096; $n = $fs.Read($buf, 0, 4096) } finally { $fs.Dispose() }
+        # UTF-16 text (PowerShell 5.1's > writes it) is full of zero bytes; its BOM says it is text.
+        if ($n -ge 2 -and (($buf[0] -eq 0xFF -and $buf[1] -eq 0xFE) -or ($buf[0] -eq 0xFE -and $buf[1] -eq 0xFF))) { return $true }
         return -not ([Array]::IndexOf($buf, [byte]0, 0, $n) -ge 0)
     } catch { return $false }
 }
@@ -679,15 +693,20 @@ if (-not $Background -and (-not $NoInline -or 'local' -in $targets)) {
     $scanCancel = if ($RunId) { Join-Path $RunsDir "$RunId\cancel" } else { '' }
     # Not $list: PowerShell names are case-blind, and that is the -List switch.
     $picked = New-Object Collections.Generic.List[string]
+    $seen = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # D:\SRC\a.ts = d:\src\a.ts
     foreach ($p in $Files) {
         if (Test-Path -LiteralPath $p -PathType Container) {
             if ($picked.Count -ge 300) { $DirsCut = $true; continue }
             # One more than fits, to tell "all of it fit" from "some was left".
-            foreach ($f in @(Get-FolderFiles $p (301 - $picked.Count) $scanCancel)) { if (-not $picked.Contains($f)) { $picked.Add($f) } }
-            if ($picked.Count -gt 300) { $DirsCut = $true; $picked.RemoveAt(300) }
-        } elseif ($picked.Contains($p)) { continue }
+            # Asked for one more than is free: getting that many means the folder had more, even when
+            # some of them were already taken.
+            $free = 300 - $picked.Count
+            $got = @(Get-FolderFiles $p ($free + 1) $scanCancel)
+            if ($got.Count -gt $free) { $DirsCut = $true }
+            foreach ($f in $got) { if ($picked.Count -lt 300 -and $seen.Add($f)) { $picked.Add($f) } }
+        } elseif ($seen.Contains($p)) { continue }
         elseif ($picked.Count -ge 300) { $OverLimit += $p }
-        else { $picked.Add($p) }
+        else { [void]$seen.Add($p); $picked.Add($p) }
     }
     $InlineFiles = @($picked)
 }
@@ -699,6 +718,9 @@ $ExtraDirs = @(foreach ($p in $Files) {
 }) | Select-Object -Unique
 # Never in write mode: an added folder becomes part of what the agent may edit, and the write scope is
 # the working directory only.
+# The agent can read the files past its inline limit itself only when it may reach them: in write mode
+# a file outside the working folder is out of its reach.
+$CanReadRest = -not ($Write -and $ExtraDirs.Count)
 if ($Write) { $ExtraDirs = @() }
 
 # ---------- build the task text (scope contract, after grok-subagent-mcp) ----------
@@ -787,7 +809,7 @@ if (-not $Background) {
         if ($Config.$t.list_files_chars) {
             if ($null -eq $script:cwdList) {
                 $limit = [int]$Config.$t.list_files_chars
-                $names = @(Get-FolderFiles $Cwd 2000 '' $false | Sort-Object | ForEach-Object { $_.Substring($Cwd.TrimEnd('\').Length).TrimStart('\') })
+                $names = @(Get-FolderFiles $Cwd 2000 $(if ($RunId) { Join-Path $RunsDir "$RunId\cancel" } else { '' }) $false | Sort-Object | ForEach-Object { $_.Substring($Cwd.TrimEnd('\').Length).TrimStart('\') })
                 $lb = New-Object Text.StringBuilder; $shown = 0
                 foreach ($nm in $names) { if ($lb.Length + $nm.Length + 3 -gt $limit) { break }; [void]$lb.AppendLine("- $nm"); $shown++ }
                 if ($shown -lt $names.Count) { [void]$lb.AppendLine("- ...and $($names.Count - $shown)$(if ($names.Count -ge 2000) { '+' }) more") }
@@ -796,7 +818,7 @@ if (-not $Background) {
             if ($script:cwdList) { $h = $h.TrimEnd() + "`r`n`r`n## Files under the working directory (relative paths; build output, .git and the like left out)`r`n" + $script:cwdList }
         }
         $headFor[$t] = $h
-        $inlineFor[$t] = if ($NoInline -and $t -ne 'local') { @{ text = $h; warning = '' } } else { Add-FileContents $h (Get-InlineBudget $t) ([bool]$Config.$t.reads_files) }
+        $inlineFor[$t] = if ($NoInline -and $t -ne 'local') { @{ text = $h; warning = '' } } else { Add-FileContents $h (Get-InlineBudget $t) ([bool]$Config.$t.reads_files -and $CanReadRest) }
         if ($inlineFor[$t].warning) { Write-Warning "${t}: files did not fit its inline limit ($(Get-InlineBudget $t) chars) - $($inlineFor[$t].warning)" }
     }
     $taskText = ($inlineFor.Values | Sort-Object { $_.text.Length } -Descending | Select-Object -First 1).text
@@ -873,6 +895,10 @@ $jobs = @(); $local = $null
 $cancelFile = Join-Path $runDir 'cancel'
 try {
 [IO.File]::WriteAllText((Join-Path $runDir 'task.md'), $taskText, $Utf8)
+# A run started without -Background is its own worker: -Cancel then also closes it after it dies.
+if (-not (Test-Path -LiteralPath (Join-Path $runDir 'worker.json'))) {
+    try { Write-FileAtomic (Join-Path $runDir 'worker.json') (@{ pid = $PID; ticks = (Get-Process -Id $PID).StartTime.Ticks } | ConvertTo-Json -Compress) } catch {}
+}
 Save-Run $false
 
 # ---------- launch CLI providers in parallel ----------
@@ -908,7 +934,7 @@ foreach ($t in $targets | Where-Object { $_ -ne 'local' }) {
         if ($over -le 0) { break }
         if ($try -ge 4 -or $NoInline -or -not $InlineFiles.Count -or -not $cfg.reads_files -or $budget -le 0) { break }
         $budget = [Math]::Max(0, $budget - $over - 1000)
-        $inlineFor[$t] = Add-FileContents $headFor[$t] $budget $true
+        $inlineFor[$t] = Add-FileContents $headFor[$t] $budget $CanReadRest
         $meta.warning = $inlineFor[$t].warning
     }
     [IO.File]::WriteAllText($promptFile, $ptext, $Utf8)
@@ -1017,6 +1043,7 @@ if ('local' -in $targets) {
     $think = ($effortFor['local'] -eq 'on')
     $meta = [ordered]@{ provider = 'local'; label = $Config.local.label; model = $(if ($m = Get-LocalServerModel) { $m } else { '(llama-server)' }); effort = $(if ($think) { 'thinking on' } else { 'thinking off' }); mode = 'read'; role = $Role; cwd = $Cwd; status = 'running'; exit = $null; seconds = 0; timeout = $TimeoutSec; started = (Get-Date).ToString('o'); warning = $inlineFor['local'].warning; server = '' }
     Save-Meta $pdir $meta
+    [IO.File]::WriteAllText((Join-Path $pdir 'prompt.md'), $inlineFor['local'].text, $Utf8)
     $local = [pscustomobject]@{ dir = $pdir; meta = $meta; think = $think; sw = [Diagnostics.Stopwatch]::StartNew(); state = 'start'; entered = $false; client = $null; cts = $null; task = $null; saved = 0.0 }
 }
 
