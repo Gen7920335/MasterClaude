@@ -1,0 +1,792 @@
+﻿<#
+ask-ai.ps1 - let Claude delegate a task to other AI CLIs (Codex, Antigravity, Grok, local llama.cpp)
+and collect their final answers. Windows PowerShell 5.1.
+
+Design borrowed from ai-cli-mcp (per-run folders with logs + exit status), PAL clink (role presets as
+files, per-CLI JSON adapters), claw-orchestrator (read-only by default per engine, an acceptance -Check
+command the agent cannot change, run ledger) and grok-subagent-mcp (scope contract on each task).
+
+Examples
+  .\ask-ai.ps1 -To codex -Prompt "Explain this bug" -Files .\a.ps1
+  .\ask-ai.ps1 -To all -Role reviewer -Files .\gpu-log.ps1 -Prompt "Review this script"
+  .\ask-ai.ps1 -To codex -Write -Cwd D:\proj -Prompt "Fix the failing test" -Check "npm test"
+  .\ask-ai.ps1 -List            # providers and whether each is available
+  .\ask-ai.ps1 -Show <runId>    # print the results of an earlier run again
+#>
+[CmdletBinding(DefaultParameterSetName = 'Ask')]
+param(
+    [Parameter(ParameterSetName = 'Ask')] [string[]]$To = @('codex'),
+    [Parameter(ParameterSetName = 'Ask')] [string]$Prompt,
+    [Parameter(ParameterSetName = 'Ask')] [string]$PromptFile,
+    [Parameter(ParameterSetName = 'Ask')] [string]$Role = 'default',
+    [Parameter(ParameterSetName = 'Ask')] [string[]]$Files = @(),
+    [Parameter(ParameterSetName = 'Ask')] [switch]$NoInline,
+    [Parameter(ParameterSetName = 'Ask')] [string]$Cwd = (Get-Location).Path,
+    [Parameter(ParameterSetName = 'Ask')] [switch]$Write,
+    [Parameter(ParameterSetName = 'Ask')] [string]$Check,
+    [Parameter(ParameterSetName = 'Ask')] [ValidateRange(10, 7200)] [int]$TimeoutSec = 600,
+    # "codex=gpt-6.2-sol,grok=grok-4.6" per provider, or a bare value when only one provider is asked.
+    [Parameter(ParameterSetName = 'Ask')] [string[]]$Model = @(),
+    [Parameter(ParameterSetName = 'Ask')] [string[]]$Effort = @(),
+    # Background: start the run as its own hidden process and print {"runId": ...} at once (used by the MasterClaude pane).
+    [Parameter(ParameterSetName = 'Ask')] [switch]$Background,
+    [Parameter(ParameterSetName = 'Ask')] [string]$RunId,
+    [Parameter(ParameterSetName = 'List')] [switch]$List,
+    [Parameter(ParameterSetName = 'Models')] [switch]$Models,
+    [Parameter(ParameterSetName = 'Catalog')] [switch]$Catalog,
+    [Parameter(ParameterSetName = 'Cancel')] [string]$Cancel,
+    # Account usage limits of one provider as JSON (codex, agy; grok and local report none).
+    [Parameter(ParameterSetName = 'Usage')] [ValidateSet('codex', 'agy', 'grok', 'local')] [string]$Usage,
+    [Parameter(ParameterSetName = 'Show')] [string]$Show
+)
+
+$ErrorActionPreference = 'Stop'
+# Callers such as the pane read stdout as UTF-8; the console default (e.g. CP949) would garble Korean text.
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
+$Root    = $PSScriptRoot
+$RunsDir = Join-Path $env:USERPROFILE '.claude\ask-ai\runs'
+$Utf8    = New-Object System.Text.UTF8Encoding($false)
+$Config  = Get-Content -Raw -Encoding UTF8 (Join-Path $Root 'providers.json') | ConvertFrom-Json
+$AllCli  = @('codex', 'agy', 'grok')
+
+# ---------- helpers ----------
+# Only real .exe files: .cmd/.bat wrappers are parsed by cmd.exe, which breaks multi-line prompts
+# and treats & | > in them as command syntax.
+# A candidate may hold a * (an app folder whose name changes with each update).
+# -Newest: try every candidate and return the one whose `--version` is highest (the Codex server
+# offers newer models only to newer clients), instead of the first that exists.
+function Find-ExeCandidates($c) {
+    $x = [Environment]::ExpandEnvironmentVariables($c)
+    if ($x -notmatch '[\\/]') {
+        Get-Command $x -CommandType Application -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -match '\.exe$' } | ForEach-Object Source
+    }
+    elseif ($x -match '\*') { Get-ChildItem -Path $x -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.exe$' } | ForEach-Object FullName }
+    elseif ($x -match '\.exe$' -and (Test-Path -LiteralPath $x)) { $x }
+}
+function Get-ExeVersion([string]$exe) {
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $v = (& $exe --version 2>&1 | Out-String) } catch { $v = '' } finally { $ErrorActionPreference = $old }
+    if ($v -match '(\d+)\.(\d+)\.(\d+)') { return [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" }
+    return [version]'0.0.0'
+}
+function Resolve-Exe($candidates, [switch]$Newest) {
+    $found = @(foreach ($c in $candidates) { Find-ExeCandidates $c })
+    if (-not $found.Count) { return $null }
+    if (-not $Newest -or $found.Count -eq 1) { return $found[0] }
+    if (-not $script:NewestCache) { $script:NewestCache = @{} }
+    $key = $found -join '|'
+    if (-not $script:NewestCache.ContainsKey($key)) {
+        $script:NewestCache[$key] = ($found | Sort-Object -Property @{ Expression = { Get-ExeVersion $_ }; Descending = $true } | Select-Object -First 1)
+    }
+    return $script:NewestCache[$key]
+}
+function Resolve-ProviderExe($name) { Resolve-Exe $Config.$name.exe -Newest:([bool]$Config.$name.exe_newest) }
+
+function Stop-Tree([int]$procId) {
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { & taskkill.exe /PID $procId /T /F 2>&1 | Out-Null } finally { $ErrorActionPreference = $old }
+}
+
+# Quote one argument per the MSVC/CommandLineToArgvW rules, so quotes, backslashes and newlines
+# reach the child intact (PowerShell 5.1's own native-arg passing strips embedded double quotes).
+function ConvertTo-WinArg([string]$s) {
+    if ($s -and $s -notmatch '[\s"]') { return $s }
+    return '"' + (([regex]::Replace($s, '(\\*)"', '$1$1\"')) -replace '(\\+)$', '$1$1') + '"'
+}
+
+function Test-LocalUp {
+    try { return ((Invoke-RestMethod $Config.local.health -TimeoutSec 2).status -eq 'ok') } catch { return $false }
+}
+
+# llama-server started on demand (providers.json local.server): exe, args, start_timeout_sec.
+# Several runs may use it at once, so it is shared: each run that uses it leaves a file named after
+# its runId (holding the ask-ai process id) in local-server\users, and the run that ends last stops
+# the server, but only one that ask-ai started itself (local-server\owner.json: pid + start time,
+# so a reused process id is never mistaken for it). A server started some other way is left on.
+$LocalDir = Join-Path (Split-Path $RunsDir) 'local-server'
+function Get-LocalServerExe { if ($Config.local.server) { Resolve-Exe @($Config.local.server.exe) } }
+function Get-LocalServerModel {
+    if (-not $Config.local.server) { return $null }
+    $a = @($Config.local.server.args); $i = [array]::IndexOf($a, '-m')
+    if ($i -ge 0 -and $i + 1 -lt $a.Count) { return (Split-Path -Leaf ([Environment]::ExpandEnvironmentVariables($a[$i + 1]))) }
+}
+function Invoke-LocalLock([scriptblock]$body) {
+    $m = New-Object Threading.Mutex($false, 'Global\ask-ai-local-server')
+    try { [void]$m.WaitOne(60000) } catch [Threading.AbandonedMutexException] { }   # a holder that died still hands it over
+    try { & $body } finally { try { $m.ReleaseMutex() } catch {}; $m.Dispose() }
+}
+function Get-OwnedServer {
+    $f = Join-Path $LocalDir 'owner.json'
+    if (-not (Test-Path -LiteralPath $f)) { return $null }
+    try { $o = Get-Content -Raw $f | ConvertFrom-Json } catch { return $null }
+    $p = Get-Process -Id ([int]$o.pid) -ErrorAction SilentlyContinue
+    if ($p -and $p.ProcessName -eq 'llama-server' -and $p.StartTime.Ticks -eq [long]$o.ticks) { return $p }
+    Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+    return $null
+}
+# Registers this run as a user of the server and starts the server when needed.
+# Returns 'ready', 'starting' (poll Test-LocalUp) or 'none' (no server and none configured).
+function Enter-LocalServer([string]$id) {
+    Invoke-LocalLock {
+        New-Item -ItemType Directory -Force -Path (Join-Path $LocalDir 'users') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $LocalDir "users\$id"), "$PID", $Utf8)
+        if (Test-LocalUp) { return 'ready' }
+        if (Get-OwnedServer) { return 'starting' }   # another run is starting it
+        if (-not $Config.local.server) { return 'none' }
+        $exe = Get-LocalServerExe
+        if (-not $exe) { throw "llama-server not found ($($Config.local.server.exe))." }
+        $argLine = @($Config.local.server.args | ForEach-Object { ConvertTo-WinArg ([Environment]::ExpandEnvironmentVariables($_)) }) -join ' '
+        $p = Start-Process -FilePath $exe -ArgumentList $argLine -WorkingDirectory (Split-Path $exe) -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput (Join-Path $LocalDir 'server-stdout.log') -RedirectStandardError (Join-Path $LocalDir 'server.log')
+        [IO.File]::WriteAllText((Join-Path $LocalDir 'owner.json'), (@{ pid = $p.Id; ticks = $p.StartTime.Ticks } | ConvertTo-Json -Compress), $Utf8)
+        return 'starting'
+    }
+}
+# Unregisters this run; when no live run uses the server any more, stops the one ask-ai started.
+# Returns $true when it stopped the server.
+function Exit-LocalServer([string]$id) {
+    Invoke-LocalLock {
+        $users = Join-Path $LocalDir 'users'
+        Remove-Item -LiteralPath (Join-Path $users $id) -Force -ErrorAction SilentlyContinue
+        $alive = @(Get-ChildItem -LiteralPath $users -File -ErrorAction SilentlyContinue | Where-Object {
+            $p = Get-Process -Id ([int]("0" + (Get-Content -Raw $_.FullName).Trim())) -ErrorAction SilentlyContinue
+            if ($p) { $true } else { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue; $false }   # its run died
+        })
+        if ($alive.Count) { return $false }
+        $s = Get-OwnedServer
+        if (-not $s) { return $false }
+        Stop-Tree $s.Id; try { [void]$s.WaitForExit(15000) } catch {}
+        Remove-Item -LiteralPath (Join-Path $LocalDir 'owner.json') -Force -ErrorAction SilentlyContinue
+        return $true
+    }
+}
+
+# ---------- account usage (for the pane) ----------
+function Format-Window([int]$mins) {
+    if ($mins -eq 10080) { return '주간' }
+    if ($mins -gt 0 -and $mins % 1440 -eq 0) { return "$($mins / 1440)일" }
+    if ($mins -gt 0 -and $mins % 60 -eq 0) { return "$($mins / 60)시간" }
+    return "$mins분"
+}
+# Codex: ask its app-server (JSON-RPC over stdio) for the live rate limits of the signed-in account.
+function Get-CodexUsage {
+    $exe = Resolve-ProviderExe codex
+    if (-not $exe) { throw 'codex not found' }
+    $psi = New-Object Diagnostics.ProcessStartInfo $exe
+    $psi.Arguments = 'app-server'; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $p = [Diagnostics.Process]::Start($psi)
+    try {
+        $null = $p.StandardError.ReadToEndAsync()
+        $w = $p.StandardInput; $w.NewLine = "`n"
+        # PowerShell's stdin writer may start with a UTF-8 BOM; an empty first line takes it, so the
+        # server rejects only that line and reads the rest.
+        $w.WriteLine('')
+        $w.WriteLine('{"id":1,"method":"initialize","params":{"clientInfo":{"name":"ask_ai","title":"ask-ai","version":"1.0.0"},"capabilities":{}}}')
+        $sw = [Diagnostics.Stopwatch]::StartNew(); $t = $p.StandardOutput.ReadLineAsync()
+        while ($sw.Elapsed.TotalSeconds -lt 20) {
+            if (-not $t.Wait(250)) { continue }
+            $l = $t.Result; if ($null -eq $l) { break }
+            if ($l -match '^\{"id":1,') { $w.WriteLine('{"method":"initialized"}'); $w.WriteLine('{"id":2,"method":"account/rateLimits/read"}') }
+            elseif ($l -match '^\{"id":2,') {
+                $r = $l | ConvertFrom-Json
+                if ($r.error) { throw $r.error.message }
+                $rl = $r.result.rateLimits
+                $lines = @(foreach ($b in @($rl.primary, $rl.secondary)) { if ($b) {
+                    [ordered]@{ label = (Format-Window $b.windowDurationMins); remaining = [math]::Max(0, 100 - [double]$b.usedPercent)
+                                resets = $(if ($b.resetsAt) { [DateTimeOffset]::FromUnixTimeSeconds([long]$b.resetsAt).ToString('o') } else { $null }) }
+                } })
+                $info = @()
+                if ($rl.planType) { $info += "플랜 $($rl.planType)" }
+                if ($rl.credits -and ($rl.credits.hasCredits -or $rl.credits.unlimited)) { $info += $(if ($rl.credits.unlimited) { '크레딧 무제한' } else { "크레딧 $($rl.credits.balance)" }) }
+                $rc = $r.result.rateLimitResetCredits
+                if ($rc -and $rc.availableCount -gt 0) { $info += "무료 한도 초기화 $($rc.availableCount)회 남음" }
+                if ($rl.rateLimitReachedType) { $info += "한도 도달: $($rl.rateLimitReachedType)" }
+                return [ordered]@{ lines = $lines; info = $info }
+            }
+            $t = $p.StandardOutput.ReadLineAsync()
+        }
+        throw 'codex app-server did not answer in 20 s'
+    } finally { try { Stop-Tree $p.Id } catch {} }
+}
+# agy: `agy usage --json` lists each model group's weekly and 5-hour buckets.
+function Get-AgyUsage {
+    $exe = Resolve-ProviderExe agy
+    if (-not $exe) { throw 'agy not found' }
+    $raw = (Invoke-Quiet $exe @('usage', '--json') | Out-String)
+    $j = ($raw.Substring($raw.IndexOf('{'))) | ConvertFrom-Json
+    $lines = @(foreach ($g in @($j.command.data.groups)) {
+        $gname = ($g.name -replace '(?i)\s*models?$', '') -replace '\s+and\s+', '·'
+        foreach ($b in @($g.buckets)) {
+            $win = switch ($b.window) { 'weekly' { '주간' } '5h' { '5시간' } default { $b.window } }
+            [ordered]@{ label = "$gname $win"; remaining = [math]::Round(100 * [double]$b.remaining_fraction, 1)
+                        resets = $(if ($b.reset_time -and $b.reset_time -notmatch '^1970') { $b.reset_time } else { $null }) }
+        }
+    })
+    return [ordered]@{ lines = $lines; info = @() }
+}
+
+function Get-Providers {
+    foreach ($n in $AllCli) {
+        $exe = Resolve-ProviderExe $n
+        [pscustomobject]@{ name = $n; label = $Config.$n.label; available = [bool]$exe; detail = $(if ($exe) { $exe } else { 'not found' }) }
+    }
+    $up = Test-LocalUp
+    $srv = if (-not $up) { Get-LocalServerExe }
+    [pscustomobject]@{ name = 'local'; label = $Config.local.label; available = ($up -or [bool]$srv)
+        detail = $(if ($up) { $Config.local.http } elseif ($srv) { "starts on demand: $srv" } else { 'llama-server not running' }) }
+}
+
+function Show-Run($dir) {
+    foreach ($p in Get-ChildItem -LiteralPath $dir -Directory | Sort-Object Name) {
+        $meta = Get-Content -Raw -Encoding UTF8 (Join-Path $p.FullName 'meta.json') | ConvertFrom-Json
+        $res  = Join-Path $p.FullName 'result.md'
+        Write-Output ("===== {0} ({1}) | {2} {3} | {4} | {5}s{6} =====" -f $meta.provider, $meta.label, $meta.model, $meta.effort, $meta.status, $meta.seconds, $(if ($meta.exit -ne $null) { " | exit $($meta.exit)" } else { '' }))
+        if (Test-Path -LiteralPath $res) { Write-Output ("" + (Get-Content -Raw -Encoding UTF8 $res)).Trim() }
+        if ($meta.status -ne 'ok') {
+            $err = Join-Path $p.FullName 'stderr.log'
+            if (Test-Path -LiteralPath $err) { Write-Output '--- stderr (tail) ---'; Get-Content -Encoding UTF8 $err -Tail 8 }
+        }
+        Write-Output ''
+    }
+    $chk = Join-Path $dir 'check.json'
+    if (Test-Path -LiteralPath $chk) {
+        $c = Get-Content -Raw -Encoding UTF8 $chk | ConvertFrom-Json
+        Write-Output ("===== check: {0} -> {1} (exit {2}) =====" -f $c.command, $c.verdict, $c.exit)
+        Write-Output $c.tail
+    }
+    $rj = Join-Path $dir 'run.json'
+    if (Test-Path -LiteralPath $rj) { $re = (Get-Content -Raw -Encoding UTF8 $rj | ConvertFrom-Json).error; if ($re) { Write-Output "===== run error: $re =====" } }
+    Write-Output "[run folder] $dir"
+}
+
+function Invoke-Quiet([string]$exe, [string[]]$a) {
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { & $exe @a 2>&1 | ForEach-Object { "$_" } } finally { $ErrorActionPreference = $old }
+}
+
+function Show-Models {
+    $info = Get-ModelInfo
+    foreach ($n in ($AllCli + 'local')) {
+        $note = switch ($n) { 'codex' { '; default model from ~/.codex/config.toml' } 'local' { ' = thinking mode' } default { '' } }
+        Write-Output "== $n$note"
+        if (-not $info.models[$n].Count) { Write-Output $(if ($n -eq 'local') { '  (llama-server not configured)' } else { '  (no models found)' }); Write-Output ''; continue }
+        foreach ($id in $info.models[$n]) {
+            $e = @($info.modelEfforts[$n][$id]); $d = $info.defaultEffort[$n][$id]
+            Write-Output ("  {0,-34} efforts: {1}{2}" -f $id, $(if ($e.Count) { $e -join ', ' } else { '(none)' }), $(if ($d) { "  (default $d)" } else { '' }))
+        }
+        Write-Output ''
+    }
+    $cfg = Join-Path $env:USERPROFILE '.codex\config.toml'
+    if (Test-Path $cfg) { Get-Content $cfg | Where-Object { $_ -match '^(model|model_reasoning_effort)\s*=' } | ForEach-Object { "codex config: $_" } }
+}
+# Parse "codex=x,grok=y" (or a bare "x" when exactly one provider is asked) into a hashtable.
+function ConvertTo-PerProvider([string[]]$items, [string[]]$targets, [string]$what) {
+    $h = @{}
+    foreach ($i in $items) { foreach ($p in ($i -split ',')) {
+        $p = $p.Trim(); if (-not $p) { continue }
+        if ($p -match '^([a-z]+)=(.+)$') {
+            if ($Matches[1] -notin $targets) { throw "-$what names '$($Matches[1])', which is not in -To ($($targets -join ', '))." }
+            $h[$Matches[1]] = $Matches[2].Trim()
+        }
+        elseif ($targets.Count -eq 1) { $h[$targets[0]] = $p }
+        else { throw "-$what '$p' is ambiguous with several providers; write it as provider=value, e.g. codex=$p." }
+    } }
+    return $h
+}
+
+# ---------- models and the efforts each one has ----------
+# Read from what each CLI reports, so a refresh follows new models and efforts without code changes:
+# codex from its model cache (supported_reasoning_levels per model), agy from `agy models` (ids end
+# in the effort: gemini-4-neon-xhigh), grok and local have one list for every model (providers.json).
+# Returns @{ models = @{provider = ids}; modelEfforts = @{provider = @{id = efforts}}; defaultEffort = @{provider = @{id = effort}} }.
+function Get-ModelInfo {
+    $models = [ordered]@{ codex = @(); agy = @(); grok = @(); local = @() }
+    $me = [ordered]@{ codex = [ordered]@{}; agy = [ordered]@{}; grok = [ordered]@{}; local = [ordered]@{} }
+    $de = [ordered]@{ codex = [ordered]@{}; agy = [ordered]@{}; grok = [ordered]@{}; local = [ordered]@{} }
+
+    $cache = Join-Path $env:USERPROFILE '.codex\models_cache.json'
+    if (Test-Path $cache) {
+        try {
+            # ConvertFrom-Json in PS 5.1 fails on this file, so use the .NET serializer.
+            Add-Type -AssemblyName System.Web.Extensions
+            $ser = New-Object Web.Script.Serialization.JavaScriptSerializer; $ser.MaxJsonLength = [int]::MaxValue
+            $j = $ser.DeserializeObject((Get-Content -Raw -Encoding UTF8 $cache))
+            foreach ($m in @($j['models'])) {
+                if ($m['visibility'] -ne 'list') { continue }
+                $id = $m['slug']; $models.codex += $id
+                $me.codex[$id] = @(@($m['supported_reasoning_levels']) | ForEach-Object { $_['effort'] } | Where-Object { $_ })
+                if ($m['default_reasoning_level']) { $de.codex[$id] = $m['default_reasoning_level'] }
+            }
+        } catch {}
+    }
+
+    $exe = Resolve-ProviderExe agy
+    if ($exe) {
+        $order = @('low', 'medium', 'high', 'xhigh', 'max', 'ultra')
+        foreach ($line in Invoke-Quiet $exe @('models')) {
+            if ($line -notmatch '^([a-z0-9][\w.-]+)\t') { continue }
+            $id = $Matches[1]
+            if ($id -match '^(.+)-(low|medium|high|xhigh|max|ultra)$') { $base = $Matches[1]; $e = $Matches[2] } else { $base = $id; $e = $null }
+            if (-not $me.agy.Contains($base)) { $me.agy[$base] = @(); $models.agy += $base }
+            if ($e) { $me.agy[$base] = @(@($me.agy[$base]) + $e | Sort-Object { $order.IndexOf($_) }) }
+        }
+    }
+
+    $exe = Resolve-ProviderExe grok
+    if ($exe) { $models.grok = @(Invoke-Quiet $exe @('models') | ForEach-Object { if ($_ -match '^\s+[*-]\s+([\w.-]+)') { $Matches[1] } }) }
+    foreach ($id in $models.grok) { $me.grok[$id] = @($Config.grok.efforts) }
+
+    try { $models.local = @((Invoke-RestMethod $Config.local.models_url -TimeoutSec 3).data | ForEach-Object { Split-Path -Leaf $_.id }) }
+    catch { $m = Get-LocalServerModel; if ($m) { $models.local = @($m) } }
+    foreach ($id in $models.local) { $me.local[$id] = @($Config.local.efforts) }
+
+    return @{ models = $models; modelEfforts = $me; defaultEffort = $de }
+}
+
+# The efforts a model takes, from the list the last -Catalog saved; $null when unknown.
+function Get-KnownEfforts([string]$provider, [string]$model) {
+    $f = Join-Path (Split-Path $RunsDir) 'model-efforts.json'
+    if (-not $model -or -not (Test-Path -LiteralPath $f)) { return $null }
+    try { $all = Get-Content -Raw -Encoding UTF8 $f | ConvertFrom-Json } catch { return $null }
+    $p = $all.$provider; if (-not $p) { return $null }
+    $prop = $p.PSObject.Properties[$model]
+    if (-not $prop) { return $null }
+    return ,@($prop.Value)
+}
+
+# Machine-readable catalog for the MasterClaude pane: availability, models, efforts per model, defaults.
+function Get-Catalog {
+    $info = Get-ModelInfo
+    # Saved for the checks before a run (Get-KnownEfforts).
+    try { [IO.File]::WriteAllText((Join-Path (Split-Path $RunsDir) 'model-efforts.json'), ($info.modelEfforts | ConvertTo-Json -Depth 5 -Compress), $Utf8) } catch {}
+    $efforts = [ordered]@{}; $defaults = [ordered]@{}
+    foreach ($n in ($AllCli + 'local')) {
+        $efforts[$n] = @($Config.$n.efforts)
+        $defaults[$n] = [ordered]@{ model = $Config.$n.defaults.model; effort = $Config.$n.defaults.effort }
+    }
+    $roles = @(Get-ChildItem (Join-Path $Root 'roles') -Filter *.md | ForEach-Object BaseName)
+    [ordered]@{
+        providers = @(Get-Providers | ForEach-Object { [ordered]@{ name = $_.name; label = $_.label; available = $_.available; detail = $_.detail } })
+        models = $info.models; efforts = $efforts; modelEfforts = $info.modelEfforts; defaultEffort = $info.defaultEffort
+        defaults = $defaults; roles = $roles; runsDir = $RunsDir
+    }
+}
+# ---------- non-ask modes ----------
+if ($List) { Get-Providers | Format-Table name, available, label, detail -AutoSize | Out-String -Width 250; return }
+if ($Models) { Show-Models; return }
+if ($Catalog) {
+    $json = Get-Catalog | ConvertTo-Json -Depth 6 -Compress
+    # Cache for the "모델교체" card flow, which reads it instead of calling the CLIs before each card.
+    try { [IO.File]::WriteAllText((Join-Path (Split-Path $RunsDir) 'catalog-cache.json'), $json, $Utf8) } catch {}
+    $json; return
+}
+if ($Cancel) {
+    $d = Join-Path $RunsDir $Cancel; if (-not (Test-Path -LiteralPath $d)) { throw "No run '$Cancel'" }
+    # The run's own loop sees this file, stops its agents (and the local request) and frees the server.
+    [IO.File]::WriteAllText((Join-Path $d 'cancel'), 'cancel', $Utf8)
+    Write-Output "cancel requested for $Cancel"; return
+}
+if ($Usage) {
+    $u = [ordered]@{ provider = $Usage; at = (Get-Date).ToString('o'); lines = @(); info = @(); note = ''; error = '' }
+    try {
+        switch ($Usage) {
+            'codex' { $r = Get-CodexUsage; $u.lines = $r.lines; $u.info = $r.info }
+            'agy'   { $r = Get-AgyUsage;   $u.lines = $r.lines; $u.info = $r.info }
+            'grok'  { $u.note = 'Grok CLI는 계정 사용량을 알려주지 않아요.' }
+            'local' { $u.note = '로컬 모델: 사용량 제한 없음' }
+        }
+    } catch { $u.error = "$($_.Exception.Message)" }
+    $u | ConvertTo-Json -Depth 5 -Compress; return
+}
+if ($Show) { $d = Join-Path $RunsDir $Show; if (-not (Test-Path -LiteralPath $d)) { throw "No run '$Show' in $RunsDir" }; Show-Run $d; return }
+
+# ---------- guard rails ----------
+# Recursion guard: a delegated agent must not delegate again (none of the reference projects had one).
+if ([int]("0" + $env:ASK_AI_DEPTH) -ge 1) { throw "ask-ai: refusing nested delegation (ASK_AI_DEPTH=$env:ASK_AI_DEPTH)." }
+if (-not $Prompt -and -not $PromptFile) { throw "Give -Prompt or -PromptFile." }
+if ($PromptFile) { $Prompt = Get-Content -Raw -Encoding UTF8 $PromptFile }
+
+$targets = @()
+foreach ($t in $To) { foreach ($x in ($t -split ',')) { $x = $x.Trim().ToLower(); if ($x -eq 'all') { $targets += $AllCli } elseif ($x) { $targets += $x } } }
+$targets = @($targets | Select-Object -Unique)
+foreach ($t in $targets) { if ($t -notin ($AllCli + 'local')) { throw "Unknown provider '$t'. Use: $($AllCli -join ', '), local, all" } }
+if ($Write -and $targets.Count -gt 1) { throw "-Write works with one provider at a time (two writers must not edit the same files)." }
+if ($Write -and 'local' -in $targets) { throw "The local model has no file tools; -Write is not supported for it." }
+
+$modelFor  = ConvertTo-PerProvider $Model  $targets 'Model'
+$effortFor = ConvertTo-PerProvider $Effort $targets 'Effort'
+if ($modelFor.ContainsKey('local')) { throw "The local model is whatever llama-server was started with; restart the server with another .gguf to change it." }
+foreach ($t in $targets) {
+    if (-not $modelFor.ContainsKey($t)  -and $Config.$t.defaults.model)  { $modelFor[$t]  = $Config.$t.defaults.model }
+    if (-not $effortFor.ContainsKey($t) -and $Config.$t.defaults.effort) { $effortFor[$t] = $Config.$t.defaults.effort }
+    # agy ids carry the effort ("gemini-4-neon-high"); with an explicit -Effort, drop the suffix so the two don't conflict.
+    if ($Config.$t.model_effort_suffix -and $modelFor[$t] -and $effortFor[$t]) {
+        $modelFor[$t] = $modelFor[$t] -replace '-(low|medium|high|xhigh|max|ultra)$', ''
+    }
+    # Efforts differ per model (gemini-4-neon has no max, gpt-6.2-sol has ultra): check against what the
+    # last -Catalog read for this model, else the provider's list, so a bad pick fails here with the choices.
+    if ($effortFor.ContainsKey($t)) {
+        $known = Get-KnownEfforts $t $modelFor[$t]
+        $allowed = if ($null -ne $known) { $known } else { @($Config.$t.efforts) }
+        $who = if ($null -ne $known) { "$t model $($modelFor[$t])" } else { $t }
+        if (-not @($allowed).Count) { throw "$who has no effort setting; leave out -Effort for $t." }
+        if ($effortFor[$t] -notin $allowed) { throw "Effort '$($effortFor[$t])' is not available for $who. Use: $(@($allowed) -join ', ')" }
+    }
+}
+
+$roleFile = Join-Path $Root "roles\$Role.md"
+if (-not (Test-Path -LiteralPath $roleFile)) { throw "Unknown role '$Role'. Roles: " + ((Get-ChildItem (Join-Path $Root 'roles') -Filter *.md | ForEach-Object BaseName) -join ', ') }
+$Cwd   = (Resolve-Path -LiteralPath $Cwd).Path
+$Files = @($Files | ForEach-Object { $_ -split '[,;]' } | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ } |
+          ForEach-Object { if ([IO.Path]::IsPathRooted($_)) { $_ } else { Join-Path $Cwd $_ } } |
+          ForEach-Object { if (-not (Test-Path -LiteralPath $_)) { throw "-Files: '$_' does not exist." }; (Resolve-Path -LiteralPath $_).Path })
+# A folder in -Files stands for the text files under it (skipping .git, node_modules, build output and
+# the like, binaries and files over 1 MB), so a whole project can be handed over. Up to 300 files.
+$SkipDirs = '\\(\.git|\.hg|\.svn|node_modules|\.venv|venv|__pycache__|bin|obj|dist|build|out|target|\.next|\.cache|runs)(\\|$)'
+function Test-TextFile([string]$path) {
+    try {
+        $fs = [IO.File]::OpenRead($path)
+        try { $buf = New-Object byte[] 4096; $n = $fs.Read($buf, 0, 4096) } finally { $fs.Dispose() }
+        return -not ([Array]::IndexOf($buf, [byte]0, 0, $n) -ge 0)
+    } catch { return $false }
+}
+$InlineFiles = @(); $SkippedFromDirs = 0
+foreach ($p in $Files) {
+    if (Test-Path -LiteralPath $p -PathType Container) {
+        $found = @(Get-ChildItem -LiteralPath $p -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName.Substring($p.Length) -notmatch $SkipDirs -and $_.Length -le 1MB -and $_.Length -gt 0 } |
+            Sort-Object FullName | Where-Object { Test-TextFile $_.FullName } | ForEach-Object FullName)
+        $InlineFiles += $found
+    } else { $InlineFiles += $p }
+}
+$InlineFiles = @($InlineFiles | Select-Object -Unique)
+if ($InlineFiles.Count -gt 300) { $SkippedFromDirs = $InlineFiles.Count - 300; $InlineFiles = @($InlineFiles | Select-Object -First 300) }
+# Folders of -Files that lie outside -Cwd: agy run headless may read only inside its workspace, so they
+# are added to it (providers.json dir_args); a CLI reading the rest of a cut-off file needs them too.
+$ExtraDirs = @(foreach ($p in $Files) {
+    $d = if (Test-Path -LiteralPath $p -PathType Container) { $p } else { Split-Path -Parent $p }
+    if (-not ($d.TrimEnd('\') + '\').StartsWith($Cwd.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { $d }
+}) | Select-Object -Unique
+
+# ---------- build the task text (scope contract, after grok-subagent-mcp) ----------
+$mode = if ($Write) { 'write' } else { 'read' }
+$sb = New-Object System.Text.StringBuilder
+[void]$sb.AppendLine((Get-Content -Raw -Encoding UTF8 $roleFile).Trim()).AppendLine()
+[void]$sb.AppendLine("## Scope")
+[void]$sb.AppendLine("- Working directory: $Cwd")
+$readOnlyLine = "- READ-ONLY: do not create, modify or delete any file, and do not run commands that change state."
+if (-not $Write) { [void]$sb.AppendLine($readOnlyLine) }
+if ($Write) { [void]$sb.AppendLine("- You MAY edit files, but only inside the working directory. Do not commit, push, delete unrelated files or install software.") }
+
+if ($Check) { [void]$sb.AppendLine("- Acceptance: the caller will run ``$Check`` afterwards; the task is done only if it passes. Do not edit the check itself.") }
+if ($Files.Count -and $NoInline) {
+    [void]$sb.AppendLine("- Relevant files (read them yourself):"); foreach ($f in $Files) { [void]$sb.AppendLine("  - $f") }
+}
+[void]$sb.AppendLine().AppendLine("## Task").AppendLine($Prompt.Trim())
+$head = $sb.ToString()
+
+# Inline file contents by default: headless read-only CLIs on Windows often cannot use their file tools
+# (agy plan mode auto-denies read_file, Codex's read-only sandbox failed to spawn its shell), so give
+# them the text directly. Each provider has its own budget (providers.json inline_files_max_chars):
+# agy takes the prompt as a command-line argument (Windows caps a command line at 32,767 chars), codex
+# reads it from stdin and grok from a file, and the local model has a small context.
+# Returns the task text and a warning naming every file that was cut or left out ('' when none).
+function Get-InlineBudget([string]$t) {
+    $v = $Config.$t.inline_files_max_chars
+    if ($v) { [int]$v } else { 24000 }
+}
+function Add-FileContents([string]$text, [int]$budget, [bool]$canRead) {
+    if (-not $InlineFiles.Count) { return @{ text = $text; warning = '' } }
+    $cut = @(); $left = @()
+    $body = New-Object System.Text.StringBuilder
+    foreach ($f in $InlineFiles) {
+        $c = "" + (Get-Content -Raw -Encoding UTF8 -LiteralPath $f)
+        if ($budget -le 0) { $left += $f; if ($canRead) { continue }; $c = "[omitted: the inline limit was used up by earlier files]" }
+        elseif ($c.Length -gt $budget) { $cut += "$f (first $budget of $($c.Length) chars)"; $c = $c.Substring(0, $budget) + "`n...[truncated here]"; $budget = 0 }
+        else { $budget -= $c.Length }
+        [void]$body.AppendLine("### $f").AppendLine('```').AppendLine($c).AppendLine('```')
+    }
+    if ($SkippedFromDirs) { $left += "$SkippedFromDirs more files from the folders (300-file limit)" }
+    # A whole folder can leave many files out: name the first ten and count the rest.
+    if ($left.Count -gt 10) { $left = @($left | Select-Object -First 10) + "...and $($left.Count - 10) more text files under: $((@($Files | Where-Object { Test-Path -LiteralPath $_ -PathType Container })) -join ', ')" }
+    $b = New-Object System.Text.StringBuilder
+    [void]$b.Append($text).AppendLine().AppendLine("## File contents")
+    if ($cut.Count -or $left.Count) {
+        if ($canRead) { [void]$b.AppendLine("Not every file fits below. Read the files and parts listed here yourself with your file tools (read-only) before answering; do not guess their contents.") }
+        else { [void]$b.AppendLine("WARNING: not every file fits. Do not guess what is missing; say in your answer which files or parts you could not see.") }
+        foreach ($x in $cut)  { [void]$b.AppendLine("- truncated: $x") }
+        foreach ($x in $left) { [void]$b.AppendLine("- omitted: $x") }
+    } else {
+        [void]$b.AppendLine("The full contents of every relevant file are below; you do not need tools to read them.")
+    }
+    [void]$b.Append($body.ToString())
+    $w = @(); if ($cut.Count) { $w += "truncated: " + ($cut -join '; ') }; if ($left.Count) { $w += "omitted: " + ($left -join '; ') }
+    return @{ text = $b.ToString(); warning = ($w -join ' | ') }
+}
+$inlineFor = @{}
+foreach ($t in $targets) {
+    # read_note: a provider's own read-mode rule, after the READ-ONLY line (agy: headless plan mode denies
+    # shell commands, and one denied command ends its run with no answer even after it read the files).
+    $h = $head
+    if (-not $Write -and $Config.$t.read_note) { $h = $h.Replace($readOnlyLine, $readOnlyLine + "`r`n- " + $Config.$t.read_note) }
+    $inlineFor[$t] = if ($NoInline -and $t -ne 'local') { @{ text = $h; warning = '' } } else { Add-FileContents $h (Get-InlineBudget $t) ([bool]$Config.$t.reads_files) }
+    if ($inlineFor[$t].warning -and -not $Background) { Write-Warning "${t}: files did not fit its inline limit ($(Get-InlineBudget $t) chars) - $($inlineFor[$t].warning)" }
+}
+$taskText = ($inlineFor.Values | Sort-Object { $_.text.Length } -Descending | Select-Object -First 1).text
+
+# ---------- run folder ----------
+# -RunId is meant only for the hidden child of a -Background run, which takes over the folder its parent made.
+if ($RunId -and ($RunId -notmatch '^\d{8}-\d{6}-[0-9a-f]{6}$' -or -not (Test-Path -LiteralPath (Join-Path $RunsDir "$RunId\run.json")) -or (Test-Path -LiteralPath (Join-Path $RunsDir "$RunId\task.md")))) {
+    throw "-RunId '$RunId' is not a run started with -Background that is waiting for its worker."
+}
+$runId  = if ($RunId) { $RunId } else { (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 6)) }
+$runDir = Join-Path $RunsDir $runId
+New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+
+function New-LiveLog($reader, $path) {
+    $fs = New-Object IO.FileStream($path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    [pscustomobject]@{ reader = $reader; task = $reader.ReadLineAsync(); fs = $fs; text = New-Object Text.StringBuilder; eof = $false }
+}
+# Append every line that has arrived; returns without blocking. Lines are flushed as they come.
+function Update-LiveLog($log) {
+    while (-not $log.eof -and $log.task.IsCompleted) {
+        $line = $log.task.Result
+        if ($null -eq $line) { $log.eof = $true; $log.fs.Dispose(); break }
+        [void]$log.text.AppendLine($line)
+        $b = $Utf8.GetBytes($line + "`n"); $log.fs.Write($b, 0, $b.Length); $log.fs.Flush()
+        $log.task = $log.reader.ReadLineAsync()
+    }
+}
+function Close-LiveLog($log, [int]$waitMs) {
+    $deadline = (Get-Date).AddMilliseconds($waitMs)
+    while (-not $log.eof -and (Get-Date) -lt $deadline) { Update-LiveLog $log; if (-not $log.eof) { Start-Sleep -Milliseconds 50 } }
+    if (-not $log.eof) { $log.eof = $true; $log.fs.Dispose() }
+    $log.text.ToString()
+}
+function Save-Meta($dir, $h) { [IO.File]::WriteAllText((Join-Path $dir 'meta.json'), ($h | ConvertTo-Json), $Utf8) }
+function Save-Run([bool]$done) {
+    $r = [ordered]@{ runId = $runId; targets = $targets; role = $Role; mode = $mode; cwd = $Cwd; prompt = $Prompt.Trim(); files = $Files
+                     model = $modelFor; effort = $effortFor; started = $script:startedAt; timeout = $TimeoutSec; done = $done; cancelled = (Test-Path -LiteralPath (Join-Path $runDir 'cancel'))
+                     error = $script:runError }
+    [IO.File]::WriteAllText((Join-Path $runDir 'run.json'), ($r | ConvertTo-Json -Depth 4), $Utf8)
+}
+$script:startedAt = (Get-Date).ToString('o')
+$script:runError = ''
+
+# Background: hand the same run to a hidden child process and return the id at once.
+if ($Background) {
+    $pf = Join-Path $runDir 'prompt-input.md'; [IO.File]::WriteAllText($pf, $Prompt, $Utf8)
+    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-RunId', $runId, '-PromptFile', $pf,
+           '-To', ($targets -join ','), '-Role', $Role, '-Cwd', $Cwd, '-TimeoutSec', "$TimeoutSec")
+    if ($Files.Count) { $a += '-Files'; $a += ($Files -join ',') }
+    if ($NoInline) { $a += '-NoInline' }
+    if ($modelFor.Count)  { $a += '-Model';  $a += (($modelFor.GetEnumerator()  | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ',') }
+    if ($effortFor.Count) { $a += '-Effort'; $a += (($effortFor.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ',') }
+    if ($Write) { $a += '-Write' }
+    if ($Check) { $a += '-Check'; $a += $Check }
+    Save-Run $false
+    # The child's own output goes to files, so a crash before it writes its error is still on record.
+    Start-Process -FilePath 'powershell.exe' -ArgumentList ((@($a) | ForEach-Object { ConvertTo-WinArg $_ }) -join ' ') -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $runDir 'worker-stdout.log') -RedirectStandardError (Join-Path $runDir 'worker-stderr.log') | Out-Null
+    Write-Output (@{ runId = $runId; runDir = $runDir } | ConvertTo-Json -Compress)
+    return
+}
+
+# Everything below runs inside try/finally, so run.json always ends with done = true (and the error,
+# if any), the local server is always released, and the pane never polls a dead run forever.
+$jobs = @(); $local = $null
+$cancelFile = Join-Path $runDir 'cancel'
+try {
+[IO.File]::WriteAllText((Join-Path $runDir 'task.md'), $taskText, $Utf8)
+Save-Run $false
+
+# ---------- launch CLI providers in parallel ----------
+foreach ($t in $targets | Where-Object { $_ -ne 'local' }) {
+    $pdir = Join-Path $runDir $t; New-Item -ItemType Directory -Force -Path $pdir | Out-Null
+    $cfg  = $Config.$t
+    $exe  = Resolve-ProviderExe $t
+    $meta = [ordered]@{ provider = $t; label = $cfg.label; model = $(if ($modelFor[$t]) { $modelFor[$t] } else { '(cli default)' }); effort = $(if ($effortFor[$t]) { $effortFor[$t] } else { '(cli default)' }); mode = $mode; role = $Role; cwd = $Cwd; status = 'running'; exit = $null; seconds = 0; timeout = $TimeoutSec; started = (Get-Date).ToString('o'); exe = $exe; warning = $inlineFor[$t].warning }
+    if (-not $exe) { $meta.status = 'unavailable'; Save-Meta $pdir $meta; continue }
+
+    $promptFile = Join-Path $pdir 'prompt.md'; $ptext = $inlineFor[$t].text; [IO.File]::WriteAllText($promptFile, $ptext, $Utf8)
+    $outFile    = Join-Path $pdir 'result.md'
+    # Single-pass substitution, so placeholder-looking text inside the prompt itself is never rewritten.
+    $vals = @{ '{PROMPT}' = $ptext; '{PROMPT_FILE}' = $promptFile; '{OUT_FILE}' = $outFile }
+    $extra = @()
+    if ($modelFor[$t])  { $extra += foreach ($a in $cfg.model_args)  { $a.Replace('{MODEL}',  $modelFor[$t]) } }
+    if ($effortFor[$t]) { $extra += foreach ($a in $cfg.effort_args) { $a.Replace('{EFFORT}', $effortFor[$t]) } }
+    $argv = foreach ($a in $cfg.$mode) {
+        if ($a -eq '{EXTRA}') { $extra }
+        elseif ($a -eq '{DIRS}') { foreach ($d in $ExtraDirs) { foreach ($x in $cfg.dir_args) { $x.Replace('{DIR}', $d) } } }
+        else { [regex]::Replace($a, '\{(PROMPT|PROMPT_FILE|OUT_FILE)\}', { param($m) $vals[$m.Value] }) }
+    }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo $exe
+    $psi.Arguments = (@($argv) | ForEach-Object { ConvertTo-WinArg $_ }) -join ' '
+    if (($psi.Arguments.Length + $exe.Length + 3) -gt 32000) {
+        $meta.status = 'error'; Save-Meta $pdir $meta
+        [IO.File]::WriteAllText((Join-Path $pdir 'stderr.log'), "Prompt too long for $t's command line (Windows limit 32,767 chars). Use fewer/smaller -Files or -NoInline.", $Utf8)
+        continue
+    }
+    $psi.WorkingDirectory = $Cwd
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $psi.EnvironmentVariables['ASK_AI_DEPTH'] = '1'
+    $psi.EnvironmentVariables['NO_COLOR'] = '1'
+
+    try {
+        $p = [System.Diagnostics.Process]::Start($psi)
+        # Read both streams line by line and append each line to its log at once, so the pane can show live progress.
+        $so = New-LiveLog $p.StandardOutput (Join-Path $pdir 'stdout.log')
+        $se = New-LiveLog $p.StandardError  (Join-Path $pdir 'stderr.log')
+        # Write stdin asynchronously so a child that never reads it cannot block the timeout loop.
+        $wr = $null
+        if ($cfg.stdin) { $bytes = $Utf8.GetBytes($ptext); $wr = $p.StandardInput.BaseStream.WriteAsync($bytes, 0, $bytes.Length) } else { $p.StandardInput.Close() }
+    } catch {
+        $meta.status = 'error'; Save-Meta $pdir $meta
+        [IO.File]::WriteAllText((Join-Path $pdir 'stderr.log'), "Failed to start ${t}: $($_.Exception.Message)", $Utf8)
+        continue
+    }
+    $jobs += [pscustomobject]@{ name = $t; cfg = $cfg; proc = $p; so = $so; se = $se; wr = $wr; dir = $pdir; out = $outFile; meta = $meta; sw = [Diagnostics.Stopwatch]::StartNew(); saved = 0.0; done = $false }
+    Save-Meta $pdir $meta
+}
+
+# ---------- local model (async HTTP, stepped by the same loop that watches the CLIs) ----------
+# States: start -> waiting (llama-server loading) -> asking (request sent) -> done.
+function Close-Local($l, [string]$status, [string]$message) {
+    if ($message) { [IO.File]::WriteAllText((Join-Path $l.dir 'stderr.log'), $message, $Utf8) }
+    if ($l.cts) { try { $l.cts.Cancel() } catch {} }
+    if ($l.client) { try { $l.client.Dispose() } catch {} }
+    if ($l.entered) { $l.entered = $false; if (Exit-LocalServer $runId) { $l.meta.server += ', stopped after use' } }
+    $l.meta.status = $status; $l.meta.seconds = [math]::Round($l.sw.Elapsed.TotalSeconds, 1)
+    Save-Meta $l.dir $l.meta
+    $l.state = 'done'
+}
+function Send-Local($l) {
+    Add-Type -AssemblyName System.Net.Http
+    $body = @{ messages = @(@{ role = 'user'; content = $inlineFor['local'].text }); max_tokens = [int]$Config.local.max_tokens; temperature = 0.2; chat_template_kwargs = @{ enable_thinking = $l.think } } | ConvertTo-Json -Depth 6
+    $l.client = New-Object Net.Http.HttpClient
+    $l.client.Timeout = [Threading.Timeout]::InfiniteTimeSpan   # the loop enforces -TimeoutSec
+    $l.cts = New-Object Threading.CancellationTokenSource
+    $content = New-Object Net.Http.StringContent($body, $Utf8, 'application/json')
+    $l.task = $l.client.PostAsync($Config.local.http, $content, $l.cts.Token)
+    $l.state = 'asking'; Save-Meta $l.dir $l.meta
+}
+function Step-Local($l, [bool]$cancelled) {
+    if ($cancelled) { Close-Local $l 'cancelled' ''; return }
+    if ($l.sw.Elapsed.TotalSeconds -ge $TimeoutSec) { Close-Local $l 'timeout' "No answer within $TimeoutSec s (state: $($l.state))."; return }
+    switch ($l.state) {
+        'start' {
+            try { $s = Enter-LocalServer $runId; $l.entered = $true }
+            catch { Close-Local $l 'error' "$($_.Exception.Message)"; return }
+            if ($s -eq 'none') { Close-Local $l 'unavailable' "llama-server is not running on $($Config.local.http), and providers.json has no local.server to start it."; return }
+            $l.meta.server = $(if ($s -eq 'ready') { 'already running' } else { 'started on demand' })
+            if ($s -eq 'ready') { Send-Local $l } else { $l.state = 'waiting'; Save-Meta $l.dir $l.meta }
+        }
+        'waiting' {
+            $limit = if ($Config.local.server.start_timeout_sec) { [int]$Config.local.server.start_timeout_sec } else { 180 }
+            if (Test-LocalUp) { Send-Local $l }
+            elseif (-not (Get-OwnedServer)) { Close-Local $l 'error' "llama-server stopped while loading; see $(Join-Path $LocalDir 'server.log')." }
+            elseif ($l.sw.Elapsed.TotalSeconds -ge $limit) { Close-Local $l 'error' "llama-server did not become ready within $limit s." }
+        }
+        'asking' {
+            if (-not $l.task.IsCompleted) { return }
+            if ($l.task.IsCanceled) { Close-Local $l 'cancelled' ''; return }
+            if ($l.task.IsFaulted) { Close-Local $l 'error' ("" + $l.task.Exception.GetBaseException().Message); return }
+            $resp = $l.task.Result
+            $raw = $resp.Content.ReadAsStringAsync().Result
+            if (-not $resp.IsSuccessStatusCode) {
+                $msg = "HTTP $([int]$resp.StatusCode) $($resp.ReasonPhrase)`n$raw"
+                if ($msg -match 'exceed|context') { $msg += "`nHint: the prompt is larger than the server's context (-c in local.server.args). Send less text or start llama-server with a larger -c." }
+                Close-Local $l 'error' $msg; return
+            }
+            $r = $raw | ConvertFrom-Json
+            $text = ("" + $r.choices[0].message.content -replace '(?s)^\s*<think>.*?</think>\s*', '').Trim()
+            [IO.File]::WriteAllText((Join-Path $l.dir 'result.md'), $text, $Utf8)
+            $l.meta.tokens = $r.usage.completion_tokens
+            if ($text) { Close-Local $l 'ok' '' } else { Close-Local $l 'error' 'The local model returned an empty answer.' }
+        }
+    }
+}
+if ('local' -in $targets) {
+    $pdir = Join-Path $runDir 'local'; New-Item -ItemType Directory -Force -Path $pdir | Out-Null
+    $think = ($effortFor['local'] -eq 'on')
+    $meta = [ordered]@{ provider = 'local'; label = $Config.local.label; model = $(if ($m = Get-LocalServerModel) { $m } else { '(llama-server)' }); effort = $(if ($think) { 'thinking on' } else { 'thinking off' }); mode = 'read'; role = $Role; cwd = $Cwd; status = 'running'; exit = $null; seconds = 0; timeout = $TimeoutSec; started = (Get-Date).ToString('o'); warning = $inlineFor['local'].warning; server = '' }
+    Save-Meta $pdir $meta
+    $local = [pscustomobject]@{ dir = $pdir; meta = $meta; think = $think; sw = [Diagnostics.Stopwatch]::StartNew(); state = 'start'; entered = $false; client = $null; cts = $null; task = $null; saved = 0.0 }
+}
+
+# ---------- wait for every agent, enforce timeout (kills the whole process tree) ----------
+while (($jobs | Where-Object { -not $_.done }) -or ($local -and $local.state -ne 'done')) {
+    $cancelled = Test-Path -LiteralPath $cancelFile
+    if ($local -and $local.state -ne 'done') {
+        Step-Local $local $cancelled
+        if ($local.state -ne 'done' -and ($local.sw.Elapsed.TotalSeconds - $local.saved) -ge 3) {
+            $local.saved = $local.sw.Elapsed.TotalSeconds; $local.meta.seconds = [math]::Round($local.saved, 0); Save-Meta $local.dir $local.meta
+        }
+    }
+    foreach ($j in $jobs | Where-Object { -not $_.done }) {
+        Update-LiveLog $j.so; Update-LiveLog $j.se
+        if ($j.wr -and $j.wr.IsCompleted) { try { $j.proc.StandardInput.Close() } catch {}; $j.wr = $null }
+        $timedOut = $j.sw.Elapsed.TotalSeconds -ge $TimeoutSec
+        if (-not $j.proc.HasExited -and ($j.sw.Elapsed.TotalSeconds - $j.saved) -ge 3) {
+            $j.saved = $j.sw.Elapsed.TotalSeconds
+            $j.meta.seconds = [math]::Round($j.saved, 0); Save-Meta $j.dir $j.meta   # live elapsed time for the pane
+        }
+        if ($j.proc.HasExited -or $timedOut -or $cancelled) {
+            if (-not $j.proc.HasExited) { Stop-Tree $j.proc.Id; $j.meta.status = $(if ($cancelled) { 'cancelled' } else { 'timeout' }) }
+            [void]$j.proc.WaitForExit(5000)
+            $stdout = Close-LiveLog $j.so 5000
+            $stderr = Close-LiveLog $j.se 5000
+            $ansi = "\x1B\[[0-9;?]*[ -/]*[@-~]"
+            if ($j.cfg.result -ne 'out_file' -or -not (Test-Path -LiteralPath $j.out) -or -not (Get-Content -Raw -LiteralPath $j.out)) {
+                [IO.File]::WriteAllText($j.out, ([regex]::Replace($stdout, $ansi, '')).Trim(), $Utf8)
+            }
+            if ($j.meta.status -notin 'timeout', 'cancelled') {
+                $j.meta.exit = $j.proc.ExitCode
+                $j.meta.status = if ($j.proc.ExitCode -eq 0 -and (Get-Content -Raw -LiteralPath $j.out)) { 'ok' } else { 'error' }
+            }
+            $j.meta.seconds = [math]::Round($j.sw.Elapsed.TotalSeconds, 1)
+            Save-Meta $j.dir $j.meta
+            $j.done = $true
+        }
+    }
+    Start-Sleep -Milliseconds 300
+}
+
+# ---------- acceptance check (after claw-orchestrator) ----------
+# The agent cannot change the command, but it can change files the command runs (package.json, test
+# files): treat a pass as evidence, not proof, and review the diff. Skipped after a cancel; it gets
+# the same time limit as the agents.
+if ($Check -and -not (Test-Path -LiteralPath $cancelFile)) {
+    $cout = Join-Path $runDir 'check-stdout.log'; $cerr = Join-Path $runDir 'check-stderr.log'
+    $cp = Start-Process -FilePath 'cmd.exe' -ArgumentList ('/d /c ' + $Check) -WorkingDirectory $Cwd -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput $cout -RedirectStandardError $cerr
+    $null = $cp.Handle   # PS 5.1 needs the handle opened early, or ExitCode stays empty
+    $finished = $cp.WaitForExit($TimeoutSec * 1000)
+    if (-not $finished) { Stop-Tree $cp.Id; [void]$cp.WaitForExit(5000) }
+    $out = ((Get-Content -Raw -Encoding UTF8 $cout -ErrorAction SilentlyContinue) + "`n" + (Get-Content -Raw -Encoding UTF8 $cerr -ErrorAction SilentlyContinue))
+    $code = if ($finished) { $cp.ExitCode } else { $null }
+    $tail = (($out.Trim() -split "`r?`n") | Select-Object -Last 25) -join "`n"
+    $c = [ordered]@{ command = $Check; exit = $code; verdict = $(if (-not $finished) { 'timeout' } elseif ($code -eq 0) { 'verified' } else { 'refuted' }); tail = $tail }
+    [IO.File]::WriteAllText((Join-Path $runDir 'check.json'), ($c | ConvertTo-Json), $Utf8)
+}
+}
+catch {
+    $script:runError = "$($_.Exception.Message)"
+    [IO.File]::WriteAllText((Join-Path $runDir 'error.log'), ($_ | Out-String), $Utf8)
+}
+finally {
+    # Whatever happened, stop what is still running and record the end of the run.
+    foreach ($j in $jobs | Where-Object { -not $_.done }) {
+        try { if (-not $j.proc.HasExited) { Stop-Tree $j.proc.Id }; $j.meta.status = 'error'; Save-Meta $j.dir $j.meta } catch {}
+    }
+    if ($local -and $local.state -ne 'done') { try { Close-Local $local 'error' "Run stopped: $script:runError" } catch {} }
+    Save-Run $true
+}
+
+Show-Run $runDir

@@ -1,0 +1,8 @@
+# 실행 기록·캐시
+runs/
+catalog-cache.json
+*.log
+*.csv
+# OS
+Thumbs.db
+.DS_Store

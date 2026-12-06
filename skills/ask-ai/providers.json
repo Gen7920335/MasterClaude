@@ -1,0 +1,67 @@
+{
+  "_comment": "Per-CLI adapters. exe: candidates tried in order (env vars expanded; bare names looked up on PATH, .exe only; * matches a folder name that changes with app updates). exe_newest: use the candidate with the highest --version instead of the first found (the Codex server offers newer models only to newer clients). inline_files_max_chars: how many chars of -Files contents are put in the prompt (agy 24k: its prompt is a command-line argument, capped at 32,767 chars; codex reads stdin and grok a file). {PROMPT} / {PROMPT_FILE} / {OUT_FILE} are filled in by ask-ai.ps1; {DIRS} becomes dir_args once per folder of -Files outside -Cwd (agy, run headless, may only read inside its workspace); reads_files: the CLI can read files itself in read mode, so files past its inline limit are left for it to read; the {EXTRA} element is replaced by the model/effort args. defaults.model / defaults.effort apply when the caller gives none (null = the CLI's own default). stdin: true sends the prompt on stdin.",
+  "codex": {
+    "label": "OpenAI Codex",
+    "exe": ["codex", "%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\*\\codex.exe", "%APPDATA%\\npm\\node_modules\\@cloudcli-ai\\cloudcli\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe"],
+    "exe_newest": true,
+    "read":  ["exec", "--sandbox", "read-only",       "--skip-git-repo-check", "--ephemeral", "-c", "approval_policy=\"never\"", "-o", "{OUT_FILE}", "{EXTRA}", "-"],
+    "write": ["exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "--ephemeral", "-c", "approval_policy=\"never\"", "-o", "{OUT_FILE}", "{EXTRA}", "-"],
+    "model_args":  ["-m", "{MODEL}"],
+    "effort_args": ["-c", "model_reasoning_effort=\"{EFFORT}\""],
+    "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "defaults": { "model": null, "effort": null },
+    "stdin": true,
+    "inline_files_max_chars": 200000,
+    "reads_files": true,
+    "result": "out_file"
+  },
+  "agy": {
+    "read_note": "Shell commands are blocked in this session and a command attempt ends it without an answer. Explore only with your file tools (list directory, find by name, search, view/read file).",
+    "label": "Google Antigravity",
+    "exe": ["agy", "%LOCALAPPDATA%\\agy\\bin\\agy.exe"],
+    "read":  ["-p={PROMPT}", "--mode", "plan",         "--print-timeout", "0s", "{DIRS}", "{EXTRA}"],
+    "write": ["-p={PROMPT}", "--mode", "accept-edits", "--print-timeout", "0s", "{DIRS}", "{EXTRA}"],
+    "dir_args": ["--add-dir", "{DIR}"],
+    "model_args":  ["--model", "{MODEL}"],
+    "effort_args": ["--effort", "{EFFORT}"],
+    "efforts": ["low", "medium", "high", "xhigh", "max"],
+    "model_effort_suffix": true,
+    "inline_files_max_chars": 24000,
+    "reads_files": true,
+    "_note": "agy model ids carry the effort (gemini-4-neon-high, claude-opus-5-5-low); with -Effort the suffix is stripped and --effort used instead (both together is rejected by agy).",
+    "defaults": { "model": null, "effort": null },
+    "stdin": false,
+    "result": "stdout"
+  },
+  "grok": {
+    "label": "xAI Grok",
+    "exe": ["grok", "%USERPROFILE%\\.grok\\bin\\grok.exe"],
+    "read":  ["--prompt-file", "{PROMPT_FILE}", "--sandbox", "read-only", "--permission-mode", "dontAsk",    "--output-format", "plain", "--disable-web-search", "--max-turns", "8", "--tools", "read_file,list_dir,grep", "--no-subagents", "{EXTRA}"],
+    "write": ["--prompt-file", "{PROMPT_FILE}",                          "--permission-mode", "acceptEdits", "--output-format", "plain", "--disable-web-search", "{EXTRA}"],
+    "model_args":  ["-m", "{MODEL}"],
+    "effort_args": ["--reasoning-effort", "{EFFORT}"],
+    "efforts": ["low", "medium", "high"],
+    "inline_files_max_chars": 200000,
+    "reads_files": true,
+    "defaults": { "model": null, "effort": "low" },
+    "_note": "effort low: default and medium both timed out (>6 min) on a 17k-char review; low took ~105 s.",
+    "stdin": false,
+    "result": "stdout"
+  },
+  "local": {
+    "label": "Local Qwen3 (llama.cpp)",
+    "http": "http://127.0.0.1:8080/v1/chat/completions",
+    "health": "http://127.0.0.1:8080/health",
+    "models_url": "http://127.0.0.1:8080/v1/models",
+    "server": {
+      "exe": "llama-server",
+      "args": ["-m", "%USERPROFILE%\\models\\model.gguf", "-ngl", "99", "-c", "4096", "--host", "127.0.0.1", "--port", "8080"],
+      "start_timeout_sec": 180
+    },
+    "max_tokens": 2048,
+    "inline_files_max_chars": 7000,
+    "efforts": ["off", "on"],
+    "_note": "effort = thinking mode: off (default) or on. server: if llama-server is not already running, ask-ai starts it with these args for the request and stops it right after (a server that was already running is left on). Remove server to require a manually started one.",
+    "defaults": { "model": null, "effort": "off" }
+  }
+}

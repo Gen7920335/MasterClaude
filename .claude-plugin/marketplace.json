@@ -1,0 +1,5 @@
+{
+  "name": "master-claude",
+  "owner": { "name": "Gen7920335" },
+  "plugins": [{ "name": "master-claude", "source": "./plugins/master-claude", "description": "MasterClaude panel: delegate tasks to Codex, agy, Grok or a local LLM" }]
+}
