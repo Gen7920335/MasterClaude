@@ -90,6 +90,8 @@ declare module 'claude-code' {
       usage: Shaped<Record<string, Usage>>
       expanded: Shaped<string>
       note: Shaped<string>
+      /** The run this pane started last ('' for none). */
+      active: Shaped<string>
     }
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "master-claude",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Side panel to send a task to Codex, Antigravity, Grok or the local LLM (via the ask-ai skill), watch them run, and hand the results to Claude to verify.",
   "types": "./types/index.d.ts"
 }

@@ -34,6 +34,9 @@ const usageAtom = atom({ plugin: 'master-claude', key: 'usage' } as const, {} as
 const historyAtom = atom({ plugin: 'master-claude', key: 'history' } as const, [] as HistoryItem[], { shape: 'history-2' })
 const expandedAtom = atom({ plugin: 'master-claude', key: 'expanded' } as const, '', { shape: 'expanded-1' })
 const noteAtom = atom({ plugin: 'master-claude', key: 'note' } as const, '', { shape: 'note-1' })
+// active-1: the run this pane started last. Kept apart from the run shown, which a click in the history
+// replaces while that run still works: a new run is refused while this one is still going.
+const activeAtom = atom({ plugin: 'master-claude', key: 'active' } as const, '', { shape: 'active-1' })
 
 let poller: Timer | undefined
 let busy = false
@@ -216,6 +219,18 @@ function asList(v: string[] | string | undefined): string[] {
   return Array.isArray(v) ? v : [v]
 }
 
+function isStale(run: RunJson): boolean {
+  const started = Date.parse(run.started ?? '')
+  return !run.done && !isNaN(started) && Date.now() - started > (2 * (run.timeout ?? 600) + 300) * 1000
+}
+
+// Whether a run is still going, read from its run.json (not from what the pane shows). A run whose
+// run.json cannot be read counts as not going: its folder is gone, and it must not block new runs.
+async function isLive($: EngineInterface, runsDir: string, runId: string): Promise<boolean> {
+  const run = await readJson<RunJson>($, `${runsDir}\\${runId}\\run.json`)
+  return !!run && !run.done && !isStale(run)
+}
+
 async function refreshRun($: EngineInterface, runId: string, isCurrent: () => boolean = () => true): Promise<RunView | undefined> {
   const cat = await read($, catalogAtom)
   if (!cat) return undefined
@@ -248,8 +263,7 @@ async function refreshRun($: EngineInterface, runId: string, isCurrent: () => bo
   if (!run.done && !error) error = (await tailLines($, `${dir}\\worker-stderr.log`, 4)).join('\n')
   // Not done long after it must have ended (agents plus -Check each get the time limit): its worker was
   // killed or the PC restarted. Polling stops; "중지" closes the run (ask-ai -Cancel sees the worker gone).
-  const started = Date.parse(run.started ?? '')
-  const stale = !run.done && !isNaN(started) && Date.now() - started > (2 * (run.timeout ?? 600) + 300) * 1000
+  const stale = isStale(run)
   if (stale && !error) error = '작업 프로세스가 끝난 것 같아요. 중지를 누르면 정리됩니다.'
   const view: RunView = {
     runId, done: !!run.done, cancelled: !!run.cancelled, prompt: run.prompt ?? '',
@@ -307,8 +321,16 @@ function startPolling($: EngineInterface, runId: string) {
         const view = await refreshRun($, runId, isCurrent)
         if (!isCurrent()) return
         if (!view) {
-          // The run folder is gone or unreadable: stop after a few tries instead of polling forever.
-          if (++misses >= 5) stopPolling($)
+          // The run folder is gone or unreadable: stop after a few tries instead of polling forever, and
+          // say so, or the pane would keep showing the run as going. Opening the pane again, or the run
+          // from the history, reads it again.
+          if (++misses >= 5) {
+            stopPolling($)
+            lastRunJson = ''
+            await update($, runAtom, r => r && r.runId === runId
+              ? { ...r, stale: true, error: '실행 기록(run.json)을 읽지 못해 확인을 멈췄어요. 패널을 다시 열거나 최근 실행에서 이 실행을 누르면 다시 읽습니다.' }
+              : r)
+          }
           return
         }
         misses = 0
@@ -392,8 +414,12 @@ async function startRunOnce($: EngineInterface, typedPrompt?: string) {
   const cat = await read($, catalogAtom)
   if (!cat) { await update($, noteAtom, () => '먼저 모델 목록을 불러와야 해요.'); return }
   // One run at a time: a second one started while the first still works could edit the same folder.
-  const shown = await read($, runAtom)
-  if (shown && !shown.done && !shown.stale) { await update($, noteAtom, () => '진행 중인 실행이 있어요. 끝나거나 중지한 뒤 시작하세요.'); return }
+  // Both the run this pane started and the one shown are read again from disk: the shown one may be
+  // an old run opened from the history while the started one still works.
+  const ids = new Set([await read($, activeAtom), (await read($, runAtom))?.runId ?? ''].filter(Boolean))
+  for (const id of ids) {
+    if (await isLive($, cat.runsDir, id)) { await update($, noteAtom, () => '진행 중인 실행이 있어요. 끝나거나 중지한 뒤 시작하세요.'); return }
+  }
   if (!form.prompt.trim()) { await update($, noteAtom, () => '맡길 작업을 입력하세요.'); return }
   if (form.targets.length === 0) { await update($, noteAtom, () => 'AI를 하나 이상 고르세요.'); return }
   if (form.write && (form.targets.length !== 1 || form.targets[0] === 'local')) {
@@ -433,6 +459,7 @@ async function startRunOnce($: EngineInterface, typedPrompt?: string) {
     const out = lastJsonLine(r.stdout) as { runId?: string } | undefined
     if (!out?.runId) throw new Error((r.stderr || r.stdout).trim().split(/\r?\n/).slice(-3).join(' ') || `exit ${r.exitCode}`)
     const runId = out.runId
+    await update($, activeAtom, () => runId)
     await update($, expandedAtom, () => '')
     await update($, noteAtom, () => '')
     stopPolling($) // the run shown before may still be polled
@@ -468,14 +495,18 @@ async function cancelRun($: EngineInterface, runId: string) {
   if (view?.done) { stopPolling($); void loadHistory($) }
 }
 
-async function showRun($: EngineInterface, runId: string) {
+// Shows a run and polls it while it goes. `collapse`: close the opened card (a click in the history).
+// A run whose run.json cannot be read is polled too, so a short failure recovers and a lasting one
+// is reported (see startPolling).
+async function showRun($: EngineInterface, runId: string, collapse = true) {
   stopPolling($) // the run shown before may still be polled
   const gen = pollGen // before any await, so a later click wins over this one
-  await update($, expandedAtom, () => '')
+  if (collapse) await update($, expandedAtom, () => '')
   if (gen !== pollGen) return
   lastRunJson = ''
   const view = await refreshRun($, runId, () => gen === pollGen)
-  if (view && !view.done && gen === pollGen) startPolling($, runId)
+  if (gen !== pollGen) return
+  if (view ? !view.done && !view.stale : (await read($, runAtom))?.runId === runId) startPolling($, runId)
 }
 
 export const register: Register = on => {
@@ -495,6 +526,11 @@ export const register: Register = on => {
   on('command.run', { command: 'master-claude' }, async $ => {
     const opened = await $.ui.open({ id: PANE, title: TITLE })
     void loadHistory($)
+    // A run shown as going that nothing polls (its reads failed, or polling stopped): read it again.
+    void (async () => {
+      const run = await read($, runAtom)
+      if (run && !run.done && !poller) await showRun($, run.runId, false)
+    })()
     const surfaces = await $.session.surfaces()
     const where = surfaces.length ? surfaces.join(', ') : '없음'
     const placed = opened?.isPlaced ? '표시됨' : '표시 안 됨'
@@ -563,22 +599,34 @@ export const register: Register = on => {
         <Text key="err" color="warning" wrap="truncate-end" maxLines={2}>사용량을 못 읽었어요: {u.error}</Text>,
         <Button key={`ur-${name}`} plain dimColor onPress={() => void loadUsage($, name, true)}>다시 읽기</Button>,
       ]
-      else rows = [
-        // Label flush left, bar and figures flush right, so the bars line up in one column.
-        ...u.lines.map(l => (
-          <Box key={`u-${l.label}`} flexDirection="row" justifyContent="space-between" gap="sm">
-            <Text dimColor wrap="truncate-end">{l.label}</Text>
-            <Text>
-              <Text color={usageColor(l.remaining)}>{bar(l.remaining)}</Text> {String(Math.round(l.remaining)).padStart(3)}%
-              <Text dimColor>{l.resets ? ` · ${fmtReset(l.resets)}` : ''}</Text>
-            </Text>
-          </Box>
-        )),
+      else {
+        // Label flush left, then bar and figures, then the reset time in a column of fixed width (empty
+        // for a limit with none), so the bars line up whether a line has a reset time, a short one
+        // ("14:30") or a long one ("12/11 14:30").
+        const resets = u.lines.map(l => fmtReset(l.resets))
+        const resetCols = Math.max(0, ...resets.map(r => r.length))
+        rows = [
+          ...u.lines.map((l, i) => (
+            <Box key={`u-${l.label}`} flexDirection="row" gap="sm">
+              <Box flexGrow={1} flexShrink={1}>
+                <Text dimColor wrap="truncate-end">{l.label}</Text>
+              </Box>
+              <Text>
+                <Text color={usageColor(l.remaining)}>{bar(l.remaining)}</Text> {String(Math.round(l.remaining)).padStart(3)}%
+              </Text>
+              {resetCols > 0 && (
+                <Box width={resetCols} flexShrink={0}>
+                  <Text dimColor>{resets[i]}</Text>
+                </Box>
+              )}
+            </Box>
+          )),
         <Box key="foot" flexDirection="row" justifyContent="space-between" gap="sm">
           <Text dimColor wrap="truncate-end">{[...u.info, `${fmtClock(u.at)} 기준`].join(' · ')}</Text>
           <Button key={`ur-${name}`} plain dimColor onPress={() => void loadUsage($, name, true)}>새로고침</Button>
         </Box>,
-      ]
+        ]
+      }
       return (
         <Box key={`usage-${name}`} flexDirection="column" flexGrow={1} flexShrink={1}>
           {rows}
