@@ -18,17 +18,25 @@ Claude Code가 다른 AI 코딩 에이전트(OpenAI Codex, Google Antigravity `a
 
 ## 설치
 
-```powershell
-New-Item -ItemType Directory -Force "$HOME\.claude\skills\ask-ai" | Out-Null
-Copy-Item -Recurse -Force .\skills\ask-ai\* "$HOME\.claude\skills\ask-ai"
-```
+1. 저장소를 받고 스킬을 복사합니다(PowerShell).
 
-패널은 선택 사항이며, 스킬을 먼저 설치해야 합니다.
+   ```powershell
+   git clone https://github.com/Gen7920335/MasterClaude.git
+   cd MasterClaude
+   New-Item -ItemType Directory -Force "$HOME\.claude\skills\ask-ai" | Out-Null
+   Copy-Item -Recurse -Force .\skills\ask-ai\* "$HOME\.claude\skills\ask-ai"
+   ```
 
-```text
-/plugin marketplace add Gen7920335/MasterClaude
-/plugin install master-claude@master-claude
-```
+2. 패널(선택)은 Claude Code 입력창에서 설치합니다.
+
+   ```text
+   /plugin marketplace add Gen7920335/MasterClaude
+   /plugin install master-claude@master-claude
+   ```
+
+3. `/reload-plugins`를 실행하거나 새 세션을 열고, `/master-claude`로 패널을 엽니다.
+
+업데이트할 때는 `git pull` 후 스킬을 다시 복사하고, 터미널에서 `claude plugin marketplace update master-claude`와 `claude plugin update master-claude@master-claude`를 실행합니다.
 
 ## 사용법
 

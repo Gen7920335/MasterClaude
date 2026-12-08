@@ -18,17 +18,25 @@ Lets Claude Code delegate tasks to other AI coding agents: OpenAI Codex, Google 
 
 ## Installation
 
-```powershell
-New-Item -ItemType Directory -Force "$HOME\.claude\skills\ask-ai" | Out-Null
-Copy-Item -Recurse -Force .\skills\ask-ai\* "$HOME\.claude\skills\ask-ai"
-```
+1. Clone the repository and copy the skill (PowerShell):
 
-Panel (optional; install the skill first):
+   ```powershell
+   git clone https://github.com/Gen7920335/MasterClaude.git
+   cd MasterClaude
+   New-Item -ItemType Directory -Force "$HOME\.claude\skills\ask-ai" | Out-Null
+   Copy-Item -Recurse -Force .\skills\ask-ai\* "$HOME\.claude\skills\ask-ai"
+   ```
 
-```text
-/plugin marketplace add Gen7920335/MasterClaude
-/plugin install master-claude@master-claude
-```
+2. Panel (optional), in the Claude Code prompt:
+
+   ```text
+   /plugin marketplace add Gen7920335/MasterClaude
+   /plugin install master-claude@master-claude
+   ```
+
+3. Run `/reload-plugins` or start a new session, then open the panel with `/master-claude`.
+
+To update: `git pull`, copy the skill again, then in a terminal run `claude plugin marketplace update master-claude` and `claude plugin update master-claude@master-claude`.
 
 ## Usage
 
