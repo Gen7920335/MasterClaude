@@ -115,3 +115,7 @@ Each run is saved under `~/.claude/ask-ai/runs/<runId>/<provider>/`: `prompt.md`
 ## Configuration
 
 Edit `skills/ask-ai/providers.json` to change per-CLI arguments, executable search paths, and default models and reasoning effort. Add a `.md` file to `roles/` to define a new role.
+
+## License
+
+[MIT](LICENSE)

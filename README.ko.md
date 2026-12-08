@@ -115,3 +115,7 @@ Copy-Item -Recurse -Force .\skills\ask-ai\* "$HOME\.claude\skills\ask-ai"
 ## 설정
 
 `skills/ask-ai/providers.json`에서 CLI별 실행 인자, 실행 파일 검색 경로, 기본 모델 및 추론 강도를 변경할 수 있습니다. `roles/`에 `.md` 파일을 추가하면 새 역할로 사용할 수 있습니다.
+
+## 라이선스
+
+[MIT](LICENSE)
