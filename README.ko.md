@@ -102,6 +102,12 @@ Copy-Item -Recurse -Force .\skills\ask-ai\* "$HOME\.claude\skills\ask-ai"
 - 하위 에이전트에 `ASK_AI_DEPTH=1`을 설정해 재귀 위임을 막습니다.
 - `-Check` 명령 자체는 에이전트가 바꿀 수 없지만, 그 명령이 사용하는 파일(테스트, `package.json`)은 바꿀 수 있습니다. 통과는 참고 근거로 보고 변경 내용을 직접 확인하세요.
 
+## 계정과 인증
+
+- MasterClaude는 각 회사의 공식 CLI(`codex`, `agy`, `grok`)를 하위 프로세스로 실행할 뿐이며, 터미널에서 직접 실행하는 것과 같은 경로입니다. 로그인은 각 CLI에서 직접 하세요. MasterClaude는 OAuth 토큰, API 키, 쿠키를 읽거나 저장하거나 전달하지 않고, 각 회사의 백엔드 API를 직접 호출하지 않습니다.
+- 패널의 사용량은 각 CLI가 제공하는 기능으로 읽습니다: `codex app-server`(`account/rateLimits/read`)와 `agy usage --json`. 모델 선택, 실행 완료, 새로고침 버튼 같은 패널 동작 때만 읽고, 타이머로 반복해서 읽지 않습니다.
+- 각 회사의 이용약관은 그대로 적용됩니다. 본인 계정으로 본인 작업에만 쓰고, 구독을 남과 공유하거나 서비스로 제공하지 말고, 과도한 자동 호출은 피하세요.
+
 ## 실행 기록
 
 각 실행은 `~/.claude/ask-ai/runs/<runId>/<provider>/`에 저장됩니다: `prompt.md`, `result.md`, `stdout.log`, `stderr.log`, `meta.json`.

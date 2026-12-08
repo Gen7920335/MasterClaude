@@ -102,6 +102,12 @@ Open it with `/master-claude`. Choose one agent (pressing another replaces it; s
 - Sub-agents get `ASK_AI_DEPTH=1`, which blocks recursive delegation.
 - `-Check` runs a command the agent cannot change, but the agent can change files that command uses (tests, `package.json`). Treat a pass as evidence and review the diff.
 
+## Accounts and authentication
+
+- MasterClaude only runs each vendor's official CLI (`codex`, `agy`, `grok`) as a subprocess, the same way you would from a terminal. Sign in with each CLI itself; MasterClaude never reads, stores, or forwards OAuth tokens, API keys, or cookies, and never calls a vendor's backend API directly.
+- Usage limits in the panel come from the CLIs' own interfaces: `codex app-server` (`account/rateLimits/read`) and `agy usage --json`. They are read only on panel actions (choosing a model, a finished run, the refresh button), never on a timer.
+- You are still bound by each vendor's terms of service. Use your own accounts for your own work: do not share a subscription or offer it to others as a service, and avoid excessive automated calls.
+
 ## Run records
 
 Each run is saved under `~/.claude/ask-ai/runs/<runId>/<provider>/`: `prompt.md`, `result.md`, `stdout.log`, `stderr.log`, `meta.json`.
