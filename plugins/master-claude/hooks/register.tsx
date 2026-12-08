@@ -600,7 +600,7 @@ export const register: Register = on => {
         <Button key={`ur-${name}`} plain dimColor onPress={() => void loadUsage($, name, true)}>다시 읽기</Button>,
       ]
       else {
-        // Label flush left, then bar and figures, then the reset time in a column of fixed width (empty
+        // Label flush left, then the bar, the percentage right-aligned in 4 columns, then the reset time in a column of fixed width (empty
         // for a limit with none), so the bars line up whether a line has a reset time, a short one
         // ("14:30") or a long one ("12/11 14:30").
         const resets = u.lines.map(l => fmtReset(l.resets))
@@ -611,9 +611,12 @@ export const register: Register = on => {
               <Box flexGrow={1} flexShrink={1}>
                 <Text dimColor wrap="truncate-end">{l.label}</Text>
               </Box>
-              <Text>
-                <Text color={usageColor(l.remaining)}>{bar(l.remaining)}</Text> {String(Math.round(l.remaining)).padStart(3)}%
-              </Text>
+              <Text color={usageColor(l.remaining)}>{bar(l.remaining)}</Text>
+              {/* Its own right-aligned column: spaces are narrower than digits in a proportional font,
+                  so padding the text would still shift a "100%" row's bar to the left. */}
+              <Box width={4} flexShrink={0} justifyContent="flex-end">
+                <Text>{Math.round(l.remaining)}%</Text>
+              </Box>
               {resetCols > 0 && (
                 <Box width={resetCols} flexShrink={0}>
                   <Text dimColor>{resets[i]}</Text>
