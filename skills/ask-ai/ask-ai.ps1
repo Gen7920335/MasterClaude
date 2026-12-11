@@ -30,6 +30,9 @@ param(
     [Parameter(ParameterSetName = 'Ask')] [string[]]$Effort = @(),
     # Background: start the run as its own hidden process and print {"runId": ...} at once (used by the MasterClaude pane).
     [Parameter(ParameterSetName = 'Ask')] [switch]$Background,
+    # Raw: send the prompt exactly as given, with no role text, scope notes, file list or file contents.
+    # The sandbox is unchanged: read-only and write mode are set by each CLI's own arguments.
+    [Parameter(ParameterSetName = 'Ask')] [switch]$Raw,
     [Parameter(ParameterSetName = 'Ask')] [string]$RunId,
     [Parameter(ParameterSetName = 'List')] [switch]$List,
     [Parameter(ParameterSetName = 'Models')] [switch]$Models,
@@ -570,6 +573,8 @@ if ($PromptFile) {
     $Prompt = "" + (Get-Content -Raw -Encoding UTF8 -LiteralPath $PromptFile)
 }
 if (-not $Prompt.Trim()) { throw "The task is empty." }
+if ($Raw -and $Files.Count) { throw "-Raw sends the prompt alone; name the files in the prompt instead of -Files." }
+if ($Raw) { $Role = 'default' }   # not used for the text; keeps run.json valid
 
 $targets = @()
 foreach ($t in $To) { foreach ($x in ($t -split ',')) { $x = $x.Trim().ToLower(); if ($x -eq 'all') { $targets += $AllCli } elseif ($x) { $targets += $x } } }
@@ -800,6 +805,7 @@ function Add-FileContents([string]$text, [int]$budget, [bool]$canRead) {
 $inlineFor = @{}; $headFor = @{}
 if (-not $Background) {
     foreach ($t in $targets) {
+        if ($Raw) { $inlineFor[$t] = @{ text = $Prompt.TrimEnd("`r", "`n"); warning = '' }; continue }
         # read_note: a provider's own read-mode rule, after the READ-ONLY line (agy: headless plan mode denies
         # shell commands, and one denied command ends its run with no answer even after it read the files).
         $h = $head
@@ -858,7 +864,7 @@ function Save-Meta($dir, $h) { Write-FileAtomic (Join-Path $dir 'meta.json') ($h
 # Elapsed-time updates while an agent runs: a failed one only waits for the next, it never stops the run.
 function Save-MetaSoft($dir, $h) { try { Save-Meta $dir $h } catch {} }
 function Save-Run([bool]$done) {
-    $r = [ordered]@{ runId = $runId; targets = $targets; role = $Role; mode = $mode; cwd = $Cwd; prompt = $Prompt.Trim(); files = $Files
+    $r = [ordered]@{ runId = $runId; targets = $targets; role = $(if ($Raw) { 'raw' } else { $Role }); mode = $mode; cwd = $Cwd; prompt = $Prompt.Trim(); files = $Files
                      model = $modelFor; effort = $effortFor; started = $script:startedAt; timeout = $TimeoutSec; done = $done; cancelled = (Test-Path -LiteralPath (Join-Path $runDir 'cancel'))
                      error = $script:runError }
     Write-FileAtomic (Join-Path $runDir 'run.json') ($r | ConvertTo-Json -Depth 4)
@@ -873,6 +879,7 @@ if ($Background) {
            '-To', ($targets -join ','), '-Role', $Role, '-Cwd', $Cwd, '-TimeoutSec', "$TimeoutSec")
     if ($Files.Count) { $a += '-Files'; $a += ($Files -join '|') }   # | cannot occur in a path; , and ; can
     if ($NoInline) { $a += '-NoInline' }
+    if ($Raw) { $a += '-Raw' }
     if ($modelFor.Count)  { $a += '-Model';  $a += (($modelFor.GetEnumerator()  | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ',') }
     if ($effortFor.Count) { $a += '-Effort'; $a += (($effortFor.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ',') }
     if ($Write) { $a += '-Write' }

@@ -44,6 +44,8 @@ To update: `git pull`, copy the skill again, then in a terminal run `claude plug
 
 **`모델교체 [task]`** asks you to choose the AI, then the model, then the reasoning effort, on three cards. Later tasks go to that AI. **`모델원복`** hands the work back to Claude. The cards also work in the mobile app over Remote Control.
 
+While it is on, a message starting with **`!`** (e.g. `!find the bug in main.py`) is sent to that AI word for word (`-Raw`). Claude adds no role, context or files, and relays the answer as it came back. Read-only stays on.
+
 ![모델교체 on mobile](docs/mobile.png)
 
 **Panel** (desktop app only), opened with `/master-claude`:
@@ -68,6 +70,7 @@ To update: `git pull`, copy the skill again, then in a terminal run `claude plug
 | `-Files` | Files or folders to include (a folder adds its text files) |
 | `-Model`, `-Effort` | Per target, e.g. `codex=gpt-6.2-sol,grok=grok-4.6`. The allowed efforts depend on the model; `-Models` lists them |
 | `-Write`, `-Check` | Let a single agent edit files; then run a check command |
+| `-Raw` | Send the prompt alone, with no role, scope notes or files |
 | `-Background`, `-Cancel`, `-Show` | Run in the background, stop a run, show a past run |
 | `-List`, `-Models`, `-Catalog`, `-Usage` | Agent status, model list, catalog, remaining limits (`codex`, `agy`) |
 

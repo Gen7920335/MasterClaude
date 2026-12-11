@@ -44,6 +44,8 @@ Claude Code가 다른 AI 코딩 에이전트(OpenAI Codex, Google Antigravity `a
 
 **`모델교체 [작업]`** 을 입력하면 카드 3장에서 AI, 모델, 추론 강도를 차례로 고릅니다. 이후 작업은 그 AI가 맡습니다. **`모델원복`** 을 입력하면 Claude가 다시 직접 합니다. 카드는 모바일 앱의 원격 제어(Remote Control)에서도 동작합니다.
 
+모델교체 상태에서 **`!`** 로 시작하는 메시지(예: `!main.py 버그 찾아`)는 그 AI에게 글자 그대로 전달됩니다(`-Raw`). Claude는 역할, 맥락, 파일을 덧붙이지 않고, 받은 답도 그대로 보여줍니다. 읽기 전용은 그대로 유지됩니다.
+
 ![모바일에서 모델교체](docs/mobile.png)
 
 **패널**은 `/master-claude`로 엽니다. 데스크톱 앱 전용입니다.
@@ -68,6 +70,7 @@ Claude Code가 다른 AI 코딩 에이전트(OpenAI Codex, Google Antigravity `a
 | `-Files` | 참고할 파일이나 폴더 (폴더는 안의 텍스트 파일) |
 | `-Model`, `-Effort` | 대상별 지정. 예: `codex=gpt-6.2-sol,grok=grok-4.6`. 추론 강도는 모델마다 다르며 `-Models`로 확인 |
 | `-Write`, `-Check` | 에이전트 하나에 파일 수정 허용, 끝난 뒤 확인 명령 실행 |
+| `-Raw` | 역할, Scope 안내, 파일 없이 작업 문장만 전달 |
 | `-Background`, `-Cancel`, `-Show` | 백그라운드 실행, 실행 중지, 지난 실행 보기 |
 | `-List`, `-Models`, `-Catalog`, `-Usage` | 에이전트 상태, 모델 목록, 카탈로그, 남은 한도(`codex`, `agy`) |
 
